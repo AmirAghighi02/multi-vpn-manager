@@ -9,3 +9,6 @@ backups/
 __pycache__/
 *.pyc
 *.tmp*
+
+# build output
+dist/
