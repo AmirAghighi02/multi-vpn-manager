@@ -177,6 +177,7 @@ def default_settings() -> Dict[str, Any]:
         "colors": "auto",
         "probe_interval": 15,                    # seconds between health-probe rounds (TUI)
         "allow_concurrent_l2tp": False,          # NM-l2tp cannot run two L2TP/IPsec VPNs at once; refuse instead of silently dropping the first
+        "dns_via_vpn": True,                     # hostnames in a VPN's route list are resolved by THAT VPN's DNS (system-wide split DNS via systemd-resolved)
         "dns_refresh": 300,                      # seconds before hostnames in route lists are resolved again
         "notifications": True,                   # desktop notifications (notify-send)
         "hidden_profiles": [],                   # VPN rows hidden in the TUI list
@@ -490,7 +491,7 @@ def _vpn_dns_servers() -> List[str]:
     return gws
 
 
-def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5) -> Tuple[List[str], str]:
+def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5, vpn_dns: Optional[List[str]] = None) -> Tuple[List[str], str]:
     """IPv4 addresses of host (cached for settings.dns_refresh seconds). Returns (ips, error).
     Fake-IP answers (198.18.0.0/15) are never used: the VPN gateways' DNS is asked instead."""
     host = host.lower().rstrip(".")
@@ -501,6 +502,17 @@ def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5)
         max_age = float(load_settings().get("dns_refresh", 300))
     if ent and now() - ent.get("ts", 0) < max_age and ent.get("ips"):
         return list(ent["ips"]), ""
+    if vpn_dns:                                 # the VPN's own DNS is authoritative for its hostnames
+        own = sorted({i for srv in vpn_dns for i in _udp_dns_a(host, srv) if not _is_fake_ip(i)},
+                     key=lambda x: tuple(int(p) for p in x.split(".")))
+        if own:
+            with _dns_lock:
+                _dns[host] = {"ips": own, "ts": now()}
+                try:
+                    atomic_write(DNS_CACHE_FILE, json.dumps(_dns, indent=1))
+                except OSError:
+                    pass
+            return own, ""
     box_: Dict[str, Any] = {}
 
     def look() -> None:
@@ -1373,7 +1385,8 @@ def clean_exclusions(routes: List[str], settings: Dict[str, Any], say: Say, keep
 
 def apply_routes(c: Dict[str, Any], iface: str, gw: str, settings: Dict[str, Any], say: Say) -> Dict[str, Any]:
     """add our split-tunnel routes; returns the state record of what we added"""
-    routes = resolve_for_apply(c, say, gw)
+    dns_srv = nm_vpn_dns(c.get("nm_uuid", ""), gw) if settings.get("dns_via_vpn", True) else []
+    routes = resolve_for_apply(c, say, gw, vpn_dns=dns_srv)
     clean_exclusions(routes, settings, say, keep_dev=iface)
     rc, _, err = priv([IP, "-4", "route", "del", "default", "dev", iface])
     if rc == 0:
@@ -1403,15 +1416,47 @@ def apply_routes(c: Dict[str, Any], iface: str, gw: str, settings: Dict[str, Any
                 rules.append(r)
     say("routes: %d added via %s%s, %d failed%s" % (len(added), iface, (" gw " + gw) if gw else "", failed,
                                                    (", %d policy rules" % len(rules)) if rules else ""), "OK" if not failed else "WARN")
-    return {"routes": added, "rules": rules}
+    rec: Dict[str, Any] = {"routes": added, "rules": rules}
+    if dns_srv:
+        d = apply_dns(c, iface, dns_srv, say)
+        if d:
+            rec["dns"] = d
+    return rec
 
 
-def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "") -> List[str]:
+def nm_vpn_dns(uuid: str, gw: str = "") -> List[str]:
+    """DNS servers the VPN pushed (NetworkManager IP4.DNS of the active connection), then its gateway"""
+    out: List[str] = []
+    if uuid:
+        rc, o, _ = sh([NMCLI, "-g", "IP4.DNS", "connection", "show", "uuid", uuid], timeout=8)
+        if rc == 0:
+            out = [x.strip() for x in re.split(r"[\n|]", o) if re.match(r"^\d+\.\d+\.\d+\.\d+$", x.strip())]
+    if gw and gw not in out:
+        out.append(gw)
+    return out
+
+
+def apply_dns(c: Dict[str, Any], iface: str, servers: List[str], say: Say) -> Dict[str, Any]:
+    """split DNS: names in the route list are answered by the VPN's DNS (systemd-resolved routing domains on its interface)"""
+    hosts = host_entries(c.get("routes", []))
+    if not hosts or not servers or not iface or not which("resolvectl"):
+        return {}
+    rc1, _, e1 = priv(["resolvectl", "dns", iface] + servers)
+    rc2, _, e2 = priv(["resolvectl", "domain", iface] + ["~" + h for h in hosts])
+    if rc1 or rc2:
+        say("split DNS not applied: %s  (run `mvm sudoers install` once to allow resolvectl)" % (e1 or e2).strip().splitlines()[0:1], "WARN")
+        return {}
+    priv(["resolvectl", "flush-caches"])
+    say("split DNS on %s: %d name(s) -> %s" % (iface, len(hosts), ", ".join(servers)), "OK")
+    return {"iface": iface, "servers": servers, "domains": hosts}
+
+
+def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "", vpn_dns: Optional[List[str]] = None) -> List[str]:
     """expand the route list for the kernel; hostnames are looked up fresh (falls back to the last known IPs)"""
     if gw and gw not in _extra_dns:
         _extra_dns.append(gw)
     for h in host_entries(c.get("routes", [])):
-        ips, err = resolve_host(h, max_age=0)
+        ips, err = resolve_host(h, max_age=0, vpn_dns=vpn_dns)
         if ips:
             say("%s → %s%s" % (h, ", ".join(ips), ("  (" + err + ")") if err else ""), "WARN" if err else "INFO")
         else:
@@ -1421,6 +1466,10 @@ def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "") -> List[str]:
 
 def remove_routes(name: str, say: Say) -> None:
     st = load_state(name)
+    d = st.get("dns") or {}
+    if d.get("iface") and d["iface"] in interfaces():
+        priv(["resolvectl", "revert", d["iface"]])
+        say("split DNS removed from %s" % d["iface"])
     n = 0
     for r in st.get("routes", []):
         rc, _, err = priv(_route_cmd("del", r["dst"], r["dev"], r.get("via", "")))
@@ -1737,6 +1786,11 @@ def sudoers_text(user: Optional[str] = None) -> str:
     cmds = ["%s route *" % IP, "%s -4 route *" % IP, "%s -4 rule *" % IP, "%s link delete *" % IP]
     if ipx != IP:
         cmds += ["%s route *" % ipx, "%s -4 route *" % ipx, "%s -4 rule *" % ipx, "%s link delete *" % ipx]
+    rv = shutil.which("resolvectl")
+    if rv:
+        for dev in ("ppp*", "tun*", "tap*", "wg*"):   # split DNS only on VPN-type interfaces
+            cmds += ["%s dns %s *" % (rv, dev), "%s domain %s *" % (rv, dev), "%s revert %s" % (rv, dev)]
+        cmds.append("%s flush-caches" % rv)
     lines = ["# managed by multi-vpn-manager (mvm.py) -- password-less routing for split-tunnel VPNs",
              "# remove with: sudo rm %s" % SUDOERS_FILE,
              "Cmnd_Alias MVM_NET = " + ", ".join(cmds),
