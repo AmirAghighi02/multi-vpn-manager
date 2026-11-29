@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.0"
+VERSION = "1.0.3"
 BASE = Path(__file__).resolve().parent       # the code (and mvm.svg)
 # Data (configs, logs, state, venv) lives next to the script in a git checkout. A system-wide install
 # (the .deb under /usr) is read-only, so its data goes to the user's home instead. MVM_HOME overrides both.
@@ -491,7 +491,22 @@ def _vpn_dns_servers() -> List[str]:
     return gws
 
 
-def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5, vpn_dns: Optional[List[str]] = None) -> Tuple[List[str], str]:
+def _ssh_resolve(host: str, remote: str, timeout: float = 10) -> List[str]:
+    """IPv4 addresses of host as the sshuttle remote sees them (getent over ssh, key login only)"""
+    ssh = which("ssh")
+    if not ssh or not re.match(r"^[A-Za-z0-9._@:\[\]-]+$", remote) or not re.match(r"^[A-Za-z0-9._-]+$", host):
+        return []
+    target, port = remote, []
+    m = re.match(r"^(.*):(\d+)$", remote)
+    if m:
+        target, port = m.group(1), ["-p", m.group(2)]
+    rc, o, _ = sh([ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"] + port + [target, "getent ahostsv4 " + host], timeout=timeout)
+    if rc != 0:
+        return []
+    return sorted({ln.split()[0] for ln in o.splitlines() if re.match(r"^\d+\.\d+\.\d+\.\d+\s", ln)})
+
+
+def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5, vpn_dns: Optional[List[str]] = None, ssh_remote: str = "") -> Tuple[List[str], str]:
     """IPv4 addresses of host (cached for settings.dns_refresh seconds). Returns (ips, error).
     Fake-IP answers (198.18.0.0/15) are never used: the VPN gateways' DNS is asked instead."""
     host = host.lower().rstrip(".")
@@ -502,9 +517,11 @@ def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5,
         max_age = float(load_settings().get("dns_refresh", 300))
     if ent and now() - ent.get("ts", 0) < max_age and ent.get("ips"):
         return list(ent["ips"]), ""
-    if vpn_dns:                                 # the VPN's own DNS is authoritative for its hostnames
-        own = sorted({i for srv in vpn_dns for i in _udp_dns_a(host, srv) if not _is_fake_ip(i)},
-                     key=lambda x: tuple(int(p) for p in x.split(".")))
+    if vpn_dns or ssh_remote:                   # the VPN's own DNS is authoritative for its hostnames
+        own = {i for srv in (vpn_dns or []) for i in _udp_dns_a(host, srv) if not _is_fake_ip(i)}
+        if not own and ssh_remote:              # sshuttle: ask the remote host's resolver
+            own = {i for i in _ssh_resolve(host, ssh_remote) if not _is_fake_ip(i)}
+        own = sorted(own, key=lambda x: tuple(int(p) for p in x.split(".")))
         if own:
             with _dns_lock:
                 _dns[host] = {"ips": own, "ts": now()}
@@ -1451,12 +1468,12 @@ def apply_dns(c: Dict[str, Any], iface: str, servers: List[str], say: Say) -> Di
     return {"iface": iface, "servers": servers, "domains": hosts}
 
 
-def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "", vpn_dns: Optional[List[str]] = None) -> List[str]:
+def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "", vpn_dns: Optional[List[str]] = None, ssh_remote: str = "") -> List[str]:
     """expand the route list for the kernel; hostnames are looked up fresh (falls back to the last known IPs)"""
     if gw and gw not in _extra_dns:
         _extra_dns.append(gw)
     for h in host_entries(c.get("routes", [])):
-        ips, err = resolve_host(h, max_age=0, vpn_dns=vpn_dns)
+        ips, err = resolve_host(h, max_age=0, vpn_dns=vpn_dns, ssh_remote=ssh_remote)
         if ips:
             say("%s → %s%s" % (h, ", ".join(ips), ("  (" + err + ")") if err else ""), "WARN" if err else "INFO")
         else:
@@ -1616,7 +1633,7 @@ def _connect_sshuttle(c: Dict[str, Any], settings: Dict[str, Any], say: Say) -> 
     if pid_alive(st.get("pid"), "sshuttle"):
         say("already running (pid %s)" % st["pid"])
         return True
-    routes = resolve_for_apply(c, say)
+    routes = resolve_for_apply(c, say, ssh_remote=c.get("ssh_remote", ""))
     clean_exclusions(routes, settings, say)
     cmd = [exe, "-r", c["ssh_remote"]] + shlex.split(c.get("ssh_args", "")) + routes
     say("starting: %s" % " ".join(shlex.quote(x) for x in cmd[:4]) + (" … (%d routes)" % len(routes)))
@@ -1702,8 +1719,12 @@ def dns_changed(c: Dict[str, Any]) -> Optional[Tuple[set, set]]:
     st = load_state(c["name"])
     if not hosts or not st:
         return None
+    dns_srv: List[str] = []
+    if c.get("kind") != "sshuttle" and load_settings().get("dns_via_vpn", True):
+        dns_srv = list((st.get("dns") or {}).get("servers") or []) or nm_vpn_dns(c.get("nm_uuid", ""), "")
+    remote = c.get("ssh_remote", "") if c.get("kind") == "sshuttle" else ""
     for h in hosts:
-        resolve_host(h)
+        resolve_host(h, vpn_dns=dns_srv, ssh_remote=remote)
     applied = set(st.get("ssh_routes") or [r["dst"] for r in st.get("routes", [])])
     wanted = set(expand_routes(c.get("routes", [])))
     return (applied, wanted) if applied != wanted and wanted else None
@@ -3524,7 +3545,9 @@ def make_app():
         TITLE = "multi-vpn-manager"
         CSS = """
         Screen { background: #1a1b26; color: #c0caf5; }
-        #banner { height: 3; padding: 0 2; background: #16161e; border-bottom: heavy #7aa2f7; content-align: left middle; }
+        #topbar { height: 3; background: #16161e; border-bottom: heavy #7aa2f7; }
+        #banner { width: 1fr; height: 3; padding: 0 2; background: #16161e; content-align: left middle; }
+        #version { width: auto; height: 3; padding: 0 2; background: #16161e; content-align: right middle; color: #565f89; }
         TabbedContent { height: 1fr; }
         TabPane { padding: 1 1; }
         Tabs { background: #16161e; }
@@ -3634,7 +3657,9 @@ def make_app():
             return base.query_one(selector, expect) if expect is not None else base.query_one(selector)
 
         def compose(self) -> ComposeResult:
-            yield Static(Text("loading …", style=C_MUTED), id="banner")
+            with Horizontal(id="topbar"):
+                yield Static(Text("loading …", style=C_MUTED), id="banner")
+                yield Static(Text("v%s" % VERSION, style="bold " + C_PURPLE), id="version")
             with TabbedContent(initial="dashboard"):
                 with TabPane("◆ Dashboard", id="dashboard"):
                     with VerticalScroll():
