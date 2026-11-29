@@ -176,6 +176,7 @@ def default_settings() -> Dict[str, Any]:
         "journal_minutes": 180,
         "colors": "auto",
         "probe_interval": 15,                    # seconds between health-probe rounds (TUI)
+        "allow_concurrent_l2tp": False,          # NM-l2tp cannot run two L2TP/IPsec VPNs at once; refuse instead of silently dropping the first
         "dns_refresh": 300,                      # seconds before hostnames in route lists are resolved again
         "notifications": True,                   # desktop notifications (notify-send)
         "hidden_profiles": [],                   # VPN rows hidden in the TUI list
@@ -1513,6 +1514,13 @@ def _connect_nm(c: Dict[str, Any], settings: Dict[str, Any], say: Say) -> bool:
         say("stale interface %s from the last session is still there -> deleting it" % old["iface"], "WARN")
         priv([IP, "link", "delete", old["iface"]])
         time.sleep(1)
+    if not p.active and p.kind == "nm-l2tp" and not settings.get("allow_concurrent_l2tp", False):
+        busy = [q.name for q in profs.values() if q.kind == "nm-l2tp" and q.active and q.uuid != p.uuid]
+        if busy:
+            say("refusing: L2TP VPN '%s' is already up. NetworkManager-l2tp runs ONE strongSwan + xl2tpd (port 1701) per machine; "
+                "starting '%s' restarts them and drops '%s'. Bring '%s' down first, or set allow_concurrent_l2tp=true "
+                "in the settings to override." % (busy[0], p.name, busy[0], busy[0]), "ERROR")
+            return False
     if not p.active:
         timeout = int(settings.get("connect_timeout", 40))
         say("nmcli connection up %s (wait up to %ss; secrets come from the GUI profile / keyring) ..." % (p.name, timeout))
