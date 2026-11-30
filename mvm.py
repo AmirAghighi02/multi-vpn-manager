@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 BASE = Path(__file__).resolve().parent       # the code (and mvm.svg)
 # Data (configs, logs, state, venv) lives next to the script in a git checkout. A system-wide install
 # (the .deb under /usr) is read-only, so its data goes to the user's home instead. MVM_HOME overrides both.

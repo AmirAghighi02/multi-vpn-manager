@@ -22,6 +22,9 @@ install -d "$PAYLOAD/DEBIAN" \
            "$PAYLOAD/usr/share/doc/$PKG"
 
 install -m 0644 "$ROOT/mvm.py" "$PAYLOAD/usr/lib/$PKG/mvm.py"
+# stamp the packaged copy so the TUI/exports report the package version
+sed -i "s/^VERSION = \".*\"/VERSION = \"$VERSION\"/" "$PAYLOAD/usr/lib/$PKG/mvm.py"
+grep -q "^VERSION = \"$VERSION\"" "$PAYLOAD/usr/lib/$PKG/mvm.py" || { echo "could not stamp VERSION" >&2; exit 1; }
 install -m 0644 "$ROOT/mvm.svg" "$PAYLOAD/usr/lib/$PKG/mvm.svg"
 install -m 0644 "$ROOT/mvm.svg" "$PAYLOAD/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
 install -m 0644 "$ROOT/README.md" "$PAYLOAD/usr/share/doc/$PKG/README.md"
