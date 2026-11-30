@@ -1713,16 +1713,24 @@ def _disconnect(c: Dict[str, Any], settings: Dict[str, Any], out: Optional[Calla
     return True
 
 
+def vpn_dns_for(c: Dict[str, Any]) -> Tuple[List[str], str]:
+    """(DNS servers, ssh remote) that are authoritative for this VPN's hostnames, so every lookup goes through the VPN"""
+    if c.get("kind") == "sshuttle":
+        return [], c.get("ssh_remote", "")
+    if not load_settings().get("dns_via_vpn", True):
+        return [], ""
+    st = load_state(c["name"]) or {}
+    srv = list((st.get("dns") or {}).get("servers") or []) or nm_vpn_dns(c.get("nm_uuid", ""), st.get("gw", ""))
+    return srv, ""
+
+
 def dns_changed(c: Dict[str, Any]) -> Optional[Tuple[set, set]]:
     """hostnames in the route list re-resolved (respecting dns_refresh). Returns (applied, wanted) if they differ."""
     hosts = host_entries(c.get("routes", []))
     st = load_state(c["name"])
     if not hosts or not st:
         return None
-    dns_srv: List[str] = []
-    if c.get("kind") != "sshuttle" and load_settings().get("dns_via_vpn", True):
-        dns_srv = list((st.get("dns") or {}).get("servers") or []) or nm_vpn_dns(c.get("nm_uuid", ""), "")
-    remote = c.get("ssh_remote", "") if c.get("kind") == "sshuttle" else ""
+    dns_srv, remote = vpn_dns_for(c)
     for h in hosts:
         resolve_host(h, vpn_dns=dns_srv, ssh_remote=remote)
     applied = set(st.get("ssh_routes") or [r["dst"] for r in st.get("routes", [])])
@@ -2394,8 +2402,9 @@ def run_doctor(settings: Dict[str, Any], only: Optional[str] = None, deep: bool 
                         "" if r.ok else "tunnel is up but this target does not answer: is the IP routed via this VPN (see routes) / is the service running?")
             else:
                 add(g, "health probes", "info", "%d configured (run when the VPN is up)" % len(c["probes"]))
+        dsrv, drem = vpn_dns_for(c)
         for h in host_entries(c.get("routes", [])):
-            ips, err = resolve_host(h, max_age=0 if deep else None)
+            ips, err = resolve_host(h, max_age=0 if deep else None, vpn_dns=dsrv, ssh_remote=drem)
             add(g, "host " + h, "ok" if ips and not err else ("warn" if ips else "fail"), ", ".join(ips) + (("  " + err) if err else "") if ips else err,
                 "" if ips else "name does not resolve — internal names may need the VPN's DNS; use an IP / CIDR instead")
         errs = journal_lines(c, minutes=30, limit=50, errors_only=True)
@@ -3175,8 +3184,9 @@ def cli_import(args) -> int:
 def cli_dns(args) -> int:
     cs = [_need(args.name)] if args.name else load_configs()
     for c in cs:
+        dsrv, drem = vpn_dns_for(c)
         for h in host_entries(c.get("routes", [])):
-            ips, err = resolve_host(h, max_age=0)
+            ips, err = resolve_host(h, max_age=0, vpn_dns=dsrv, ssh_remote=drem)
             print("%-16s %-36s %s%s" % (c["name"], h, ", ".join(ips) or "-", ("  (" + err + ")") if err else ""))
         ch = dns_changed(c)
         if ch:
