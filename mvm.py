@@ -1403,7 +1403,21 @@ def clean_exclusions(routes: List[str], settings: Dict[str, Any], say: Say, keep
 def apply_routes(c: Dict[str, Any], iface: str, gw: str, settings: Dict[str, Any], say: Say) -> Dict[str, Any]:
     """add our split-tunnel routes; returns the state record of what we added"""
     dns_srv = nm_vpn_dns(c.get("nm_uuid", ""), gw) if settings.get("dns_via_vpn", True) else []
+    dns_routes: List[str] = []
+    if dns_srv and host_entries(c.get("routes", [])):
+        # the VPN's DNS server must itself be reachable through the tunnel, or every lookup times out on the LAN
+        for srv in dns_srv:
+            if srv == gw:
+                continue            # the gateway is on-link already
+            d_ = "%s/32" % srv
+            rc, _, _ = priv(_route_cmd("replace", d_, iface, gw))
+            if rc != 0 and gw:
+                rc, _, _ = priv(_route_cmd("replace", d_, iface))
+            if rc == 0:
+                dns_routes.append(d_)
+                say("DNS server %s routed through %s" % (srv, iface), "INFO")
     routes = resolve_for_apply(c, say, gw, vpn_dns=dns_srv)
+    routes += [r for r in dns_routes if r not in routes]
     clean_exclusions(routes, settings, say, keep_dev=iface)
     rc, _, err = priv([IP, "-4", "route", "del", "default", "dev", iface])
     if rc == 0:
@@ -1524,7 +1538,7 @@ def handoff(dsts: set, leaving: str, say: Say) -> None:
 
 def drop_stale(c: Dict[str, Any], old: Dict[str, Any], say: Say) -> None:
     """on re-apply: remove routes/rules we added earlier that are no longer in the config"""
-    keep = set(expand_routes(c.get("routes", [])))
+    keep = set(expand_routes(c.get("routes", []))) | {"%s/32" % x for x in (old.get("dns") or {}).get("servers", [])}
     n = 0
     for r in old.get("routes", []):
         if r["dst"] not in keep:
@@ -1734,6 +1748,7 @@ def dns_changed(c: Dict[str, Any]) -> Optional[Tuple[set, set]]:
     for h in hosts:
         resolve_host(h, vpn_dns=dns_srv, ssh_remote=remote)
     applied = set(st.get("ssh_routes") or [r["dst"] for r in st.get("routes", [])])
+    applied -= {"%s/32" % x for x in (st.get("dns") or {}).get("servers", [])}   # the VPN DNS server's own route is not a config entry
     wanted = set(expand_routes(c.get("routes", [])))
     return (applied, wanted) if applied != wanted and wanted else None
 
