@@ -238,3 +238,15 @@ Example `configs/office.json`:
 ### How wildcard / glob domains work
 
 The domain behind a wildcard (`example.com`) is set as a systemd-resolved routing domain on the VPN interface, pointing at a small local forwarder (`mvm dnsproxy`, started by `up` / `apply`, stopped by `down`). For every name it decides: **via the VPN** (forwarded to the VPN's DNS, and each IPv4 answer is routed through the tunnel before the reply, `/32` + policy rule) or **direct** (forwarded to the system's normal DNS, nothing routed). Precedence: `!exclude`, then exact names and globs, then the bare wildcard (auto). Decisions are cached for 5 minutes and shown in the **Routing map** tab: one list of names via the VPN, one of names kept direct, each with its reason.
+
+### Full probe
+
+`Full probe` (VPNs tab, or key `x`; CLI: `mvm fullprobe NAME`) tests everything a VPN is supposed to carry, in one go, and streams the result:
+
+- **tunnel**: the interface is up and the gateway answers.
+- **dns**: each DNS server of the VPN is reached through the tunnel and answers.
+- **route**: every IP / CIDR / range entry. All its prefixes must really leave through the tunnel (`ip route get`), then sample hosts (first / middle / last) are tried with ping, then TCP 443/80/22 (a refused connection still proves the path).
+- **host**: every hostname is resolved through the VPN's DNS, then each IP is path- and reachability-checked.
+- **domain**: for wildcards and globs, every name that has gone through the VPN so far is re-resolved the way the system does it (resolver, forwarder, VPN DNS) and checked the same way. Names kept direct are not probed. Open the sites first, so names are discovered.
+
+`✖` = wrong path / does not resolve, `⚠` = routed but silent or a fake-IP answered, `•` = note (e.g. a sparse range). The last result is kept in `state/<vpn>.full.json`, and the summary is added to the events timeline. `mvm fullprobe` exits 1 when anything failed.

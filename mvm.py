@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 BASE = Path(__file__).resolve().parent       # the code (and mvm.svg)
 # Data (configs, logs, state, venv) lives next to the script in a git checkout. A system-wide install
 # (the .deb under /usr) is read-only, so its data goes to the user's home instead. MVM_HOME overrides both.
@@ -2675,6 +2675,235 @@ def load_probe_results(name: str) -> List[ProbeResult]:
         return []
 
 
+# ---------------------------------------------------------------- full probe: every route entry, hostname and discovered wildcard name
+@dataclass
+class FullProbe:
+    group: str            # tunnel | dns | route | host | domain
+    target: str
+    level: str            # ok | warn | fail | info
+    detail: str
+    ms: Optional[float] = None
+
+
+def full_probe_path(name: str) -> Path:
+    return STATE / ("%s.full.json" % name)
+
+
+def load_full_probe(name: str) -> Dict[str, Any]:
+    try:
+        d = json.loads(full_probe_path(name).read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _route_dev(ip: str) -> str:
+    """the interface the kernel really sends `ip` through ('' if unknown)"""
+    rc, o, _ = sh([IP, "-4", "route", "get", ip], timeout=5)
+    m = re.search(r"\bdev (\S+)", o) if rc == 0 else None
+    return m.group(1) if m else ""
+
+
+def _reach(ip: str, timeout: float = 3.0) -> Tuple[bool, str, Optional[float]]:
+    """is the host there? ping, then TCP 443/80/22 ('connection refused' still proves the path works)"""
+    r = run_probe("ping:" + ip, timeout)
+    if r.ok:
+        return True, "ping %.0f ms" % (r.ms or 0), r.ms
+    for port in (443, 80, 22):
+        r = run_probe("tcp:%s:%d" % (ip, port), min(timeout, 2.0))
+        if r.ok:
+            return True, "tcp/%d open" % port, r.ms
+        if "refused" in (r.detail or "").lower():
+            return True, "tcp/%d refused (host answers)" % port, r.ms
+    return False, "no answer to ping or tcp 443/80/22", None
+
+
+def _sample_hosts(prefixes: List[str]) -> List[str]:
+    """up to three addresses to try for a set of prefixes: first, middle and last"""
+    if not prefixes:
+        return []
+    out: List[str] = []
+    picks = [(prefixes[0], 0), (prefixes[len(prefixes) // 2], 1), (prefixes[-1], 2)]
+    for p, which in picks:
+        n = ipaddress.ip_network(p, strict=False)
+        if n.num_addresses == 1:
+            ip = n.network_address
+        elif which == 0:
+            ip = n.network_address + 1
+        elif which == 2:
+            ip = n.broadcast_address - 1
+        else:
+            ip = n.network_address + n.num_addresses // 2
+        if str(ip) not in out:
+            out.append(str(ip))
+    return out
+
+
+def _ips_report(ips: List[str], dev: str, timeout: float) -> Tuple[str, str, Optional[float]]:
+    """route + reachability of resolved IPs -> (level, detail, best ms)"""
+    parts: List[str] = []
+    worst, best = "ok", None
+    rank = {"ok": 0, "info": 1, "warn": 2, "fail": 3}
+    for ip in ips[:6]:
+        via = _route_dev(ip)
+        lv = "ok"
+        if dev and via != dev:
+            parts.append("%s ✖ goes via %s, not %s" % (ip, via or "?", dev))
+            lv = "fail"
+        else:
+            okr, why, ms = _reach(ip, timeout)
+            parts.append("%s ✔ via %s · %s" % (ip, via or "?", why) if okr else "%s ⚠ via %s · %s" % (ip, via or "?", why))
+            if okr and ms is not None and (best is None or ms < best):
+                best = ms
+            lv = "ok" if okr else "warn"
+        if rank[lv] > rank[worst]:
+            worst = lv
+    if len(ips) > 6:
+        parts.append("+%d more" % (len(ips) - 6))
+    return worst, "; ".join(parts), best
+
+
+def full_probe(c: Dict[str, Any], say: Optional[Callable[[str], None]] = None, timeout: float = 3.0, workers: int = 12) -> List[FullProbe]:
+    """test everything this VPN is supposed to carry: the tunnel and its gateway, its DNS servers, every route entry (kernel path through
+    the tunnel + reachable sample hosts), every hostname (resolved through the VPN's DNS) and every name a wildcard / glob has sent through
+    the VPN so far. Returns the results (also saved to state/<vpn>.full.json); `say` gets one line per result as it completes."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    say = say or (lambda _l: None)
+    name = c["name"]
+    st = load_state(name)
+    is_ssh = c.get("kind") == "sshuttle"
+    dev = "" if is_ssh else (st.get("iface") or "")
+    results: List[FullProbe] = []
+    icon = {"ok": "✔", "warn": "⚠", "fail": "✖", "info": "•"}
+
+    def emit(r: FullProbe) -> None:
+        results.append(r)
+        say("%s %-6s %s  %s" % (icon.get(r.level, "•"), r.group, r.target, r.detail))
+
+    say("=== full probe %s ===" % name)
+    if is_ssh:
+        if not pid_alive(st.get("pid"), "sshuttle"):
+            emit(FullProbe("tunnel", name, "fail", "sshuttle is not running"))
+            return _full_probe_done(name, results, say)
+        emit(FullProbe("tunnel", name, "ok", "sshuttle running (pid %s); routes are iptables-based, so only reachability is tested" % st.get("pid")))
+    else:
+        if not dev or dev not in interfaces():
+            emit(FullProbe("tunnel", name, "fail", "the VPN is not up (no tunnel interface): bring it up first"))
+            return _full_probe_done(name, results, say)
+        gw = st.get("gw") or ""
+        if gw:
+            ms = ping(gw, timeout=2)
+            emit(FullProbe("tunnel", "%s → %s" % (dev, gw), "ok" if ms is not None else "warn",
+                           "gateway ping %.0f ms" % ms if ms is not None else "gateway does not answer ping (often normal)", ms))
+        else:
+            emit(FullProbe("tunnel", dev, "ok", "interface is up"))
+
+    routes = c.get("routes") or []
+    dsrv, drem = vpn_dns_for(c)
+    tasks: List[Tuple[str, Callable[[], FullProbe]]] = []
+
+    # DNS servers
+    probe_name = next((h for h in host_entries(routes)), "")
+    for srv in (dsrv if not is_ssh else []):
+        def dns_task(srv: str = srv) -> FullProbe:
+            via = _route_dev(srv.split(":")[0])
+            if dev and via != dev:
+                return FullProbe("dns", srv, "warn", "DNS server %s is reached via %s, not the tunnel: lookups may time out" % (srv, via or "?"))
+            if probe_name:
+                ips = _udp_dns_a(probe_name, srv, timeout=2.5)
+                return FullProbe("dns", srv, "ok" if ips else "warn", "answers %s → %s" % (probe_name, ", ".join(ips)) if ips
+                                 else "no answer for %s (this server may not serve it)" % probe_name)
+            return FullProbe("dns", srv, "ok", "routed via %s" % (via or "?"))
+        tasks.append(("dns", dns_task))
+
+    # route entries (IPs, CIDRs, ranges)
+    for e in routes:
+        n = norm_entry(str(e))
+        if not n or is_host(n) or is_pattern(n):
+            continue
+
+        def route_task(n: str = n) -> FullProbe:
+            prefixes = expand_entry(n, resolve=False)[:500]
+            label = entry_label(n)
+            bad = []
+            if dev:
+                for p in prefixes:
+                    first = str(ipaddress.ip_network(p, strict=False).network_address + (1 if ipaddress.ip_network(p, strict=False).num_addresses > 2 else 0))
+                    via = _route_dev(first)
+                    if via != dev:
+                        bad.append("%s via %s" % (short_route(p), via or "?"))
+            if bad:
+                return FullProbe("route", label, "fail", "%d of %d prefix(es) NOT routed through %s: %s" % (len(bad), len(prefixes), dev, ", ".join(bad[:3])))
+            samples = _sample_hosts(prefixes)
+            ans, ms_best = [], None
+            for ip in samples:
+                okr, why, ms = _reach(ip, timeout)
+                if okr:
+                    ans.append("%s %s" % (ip, why))
+                    if ms is not None and (ms_best is None or ms < ms_best):
+                        ms_best = ms
+            routed = "%d prefix(es) routed via %s" % (len(prefixes), dev) if dev else "%d prefix(es)" % len(prefixes)
+            single = len(prefixes) == 1 and ipaddress.ip_network(prefixes[0], strict=False).num_addresses == 1
+            if ans:
+                return FullProbe("route", label, "ok", "%s · %d/%d sample host(s) answered: %s" % (routed, len(ans), len(samples), "; ".join(ans[:2])), ms_best)
+            return FullProbe("route", label, "warn" if single else "info",
+                             "%s · no sample host answered ping or tcp 443/80/22%s" % (routed, " (host down or filtered)" if single else " (normal for sparse ranges)"))
+        tasks.append(("route", route_task))
+
+    # hostnames: resolved through the VPN's DNS
+    for h in host_entries(routes):
+        def host_task(h: str = h) -> FullProbe:
+            ips, err = resolve_host(h, max_age=0, vpn_dns=dsrv, ssh_remote=drem)
+            if not ips:
+                return FullProbe("host", h, "fail", "does not resolve through the VPN's DNS (%s)" % err)
+            lv, detail, ms = _ips_report(ips, dev, timeout)
+            return FullProbe("host", h, lv, detail + ("  (%s)" % err if err else ""), ms)
+        tasks.append(("host", host_task))
+
+    # wildcard / glob domains: the names that really went through the VPN
+    pats = [n for n in (norm_entry(str(e)) for e in routes) if n and is_pattern(n) and not n.startswith("!")]
+    seen = load_learned(name).get("domains", {}) if not is_ssh else {}
+    names = sorted(k for k, v in seen.items() if v.get("verdict") == "vpn")
+    for d in names[:200]:
+        def dom_task(d: str = d) -> FullProbe:
+            try:
+                ips = sorted({a[4][0] for a in socket.getaddrinfo(d, None, socket.AF_INET, socket.SOCK_STREAM)})   # the full path: resolved → forwarder → VPN DNS
+            except OSError as e:
+                return FullProbe("domain", d, "fail", "does not resolve now (%s)" % e)
+            if any(_is_fake_ip(i) for i in ips):
+                return FullProbe("domain", d, "warn", "the system resolver returned a fake-IP (%s): a TUN proxy is answering before the VPN" % ips[0])
+            lv, detail, ms = _ips_report(ips, dev, timeout)
+            return FullProbe("domain", d, lv, detail, ms)
+        tasks.append(("domain", dom_task))
+    if pats and not names:
+        emit(FullProbe("domain", ", ".join(pats[:3]), "info", "no names have gone through the VPN yet: open the sites, then run the probe again"))
+    if len(names) > 200:
+        emit(FullProbe("domain", "…", "info", "%d more names not probed (limit 200)" % (len(names) - 200)))
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(fn): grp for grp, fn in tasks}
+        for f in as_completed(futs):
+            try:
+                emit(f.result())
+            except Exception as e:  # noqa: BLE001
+                emit(FullProbe(futs[f], "?", "fail", "probe crashed: %r" % e))
+    return _full_probe_done(name, results, say)
+
+
+def _full_probe_done(name: str, results: List[FullProbe], say: Callable[[str], None]) -> List[FullProbe]:
+    order = {"tunnel": 0, "dns": 1, "route": 2, "host": 3, "domain": 4}
+    results.sort(key=lambda r: (order.get(r.group, 9), r.target))
+    cnt = {lv: sum(1 for r in results if r.level == lv) for lv in ("ok", "warn", "fail", "info")}
+    summary = "%d ok · %d warning(s) · %d failed · %d note(s)" % (cnt["ok"], cnt["warn"], cnt["fail"], cnt["info"])
+    try:
+        atomic_write(full_probe_path(name), json.dumps({"ts": now(), "summary": summary, "results": [r.__dict__ for r in results]}, indent=1) + "\n")
+    except OSError:
+        pass
+    event(name, "probe", "full probe: " + summary)
+    say(("✔ " if not cnt["fail"] and not cnt["warn"] else ("✖ " if cnt["fail"] else "⚠ ")) + "full probe done: " + summary)
+    return results
+
+
 # ---------------------------------------------------------------- event timeline
 EVENTS_FILE = STATE / "events.jsonl"
 EVENT_ICON = {"up": ("▲", C_GREEN), "down": ("▼", C_MUTED), "fail": ("✖", C_RED), "dropped": ("▼", C_RED), "routes": ("⇢", C_CYAN),
@@ -3823,6 +4052,12 @@ def cli_import(args) -> int:
     return 0
 
 
+def cli_fullprobe(args) -> int:
+    c = _need(args.name)
+    res = full_probe(c, say=print)
+    return 0 if not any(r.level == "fail" for r in res) else 1
+
+
 def cli_dnsproxy(args) -> int:
     c = next((x for x in load_configs() if x["name"] == args.name), None)
     covered = expand_routes((c or {}).get("routes", []))
@@ -4280,6 +4515,7 @@ def make_app():
             Binding("o", "autostart", "Autostart"),
             Binding("l", "logs", "Logs"),
             Binding("v", "view_output", "Output"),
+            Binding("x", "full_probe", "Full probe"),
             Binding("h", "hide", "Hide"),
             Binding("f", "fix", "Fix"),
             Binding("g", "refresh_all", "Refresh"),
@@ -4349,6 +4585,8 @@ def make_app():
                                 yield Button("Secrets", id="b-secrets")
                                 yield Button("Adopt", id="b-adopt", variant="success")
                                 yield Button("+ sshuttle", id="b-newssh")
+                            with Horizontal(classes="bar"):
+                                yield Button("Full probe", id="b-full", variant="warning")
                             with Horizontal(classes="bar"):
                                 yield Button("Autostart", id="b-auto")
                                 yield Button("Logs", id="b-logs")
@@ -4754,6 +4992,15 @@ def make_app():
                 self.notify("✖ %s failed — press v for the output\n%s" % (title, last[:140]), severity="error", timeout=12)
             self.live_refresh(True)
 
+        def action_full_probe(self) -> None:
+            s = self.cur()
+            if not s or not s.configured or not s.cfg:
+                self.notify("select a managed VPN first", severity="warning")
+                return
+            cfg = dict(s.cfg)
+            cfg["name"] = s.name
+            self.push_screen(RunLog("Full probe: %s" % s.name, lambda say: not any(r.level == "fail" for r in full_probe(cfg, say))))
+
         def action_view_output(self) -> None:
             name = self.sel
             if not name or name not in self.op_output:
@@ -4915,7 +5162,7 @@ def make_app():
             m = {"b-up": self.action_up, "b-down": self.action_down, "b-restart": self.action_restart, "b-apply": self.action_apply,
                  "b-edit": self.action_edit, "b-secrets": self.action_secrets, "b-adopt": self.action_adopt, "b-newssh": self.action_new_ssh,
                  "b-auto": self.action_autostart, "b-logs": self.action_logs, "b-del": self.forget,
-                 "b-check": lambda: self.check_selected(), "log-reload": lambda: self.load_log(True),
+                 "b-check": lambda: self.check_selected(), "b-full": self.action_full_probe, "log-reload": lambda: self.load_log(True),
                  "doc-quick": lambda: self.run_doctor_bg(False), "doc-deep": lambda: self.run_doctor_bg(True), "doc-fix": self.action_fix,
                  "doc-sudo": self.install_sudo, "s-sudo": self.install_sudo, "s-save": self.save_settings_form,
                  "s-export": self.export_dialog, "s-import": self.import_dialog, "log-next": self.next_error}
@@ -5295,6 +5542,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     im = sub.add_parser("import", help="import a bundle made by export")
     im.add_argument("file")
     im.add_argument("--overwrite", action="store_true", help="replace configs with the same name")
+    fp = sub.add_parser("fullprobe", help="test every route, hostname and wildcard-discovered domain of a VPN (tunnel path + reachability)")
+    fp.add_argument("name")
     dp = sub.add_parser("dnsproxy", help=argparse.SUPPRESS)   # internal: started by `up` for wildcard domains
     dp.add_argument("--public", default="-")
     dp.add_argument("name")
@@ -5326,7 +5575,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     plain = {"doctor": cli_doctor, "bootstrap": cli_bootstrap, "up": cli_up, "down": cli_down, "restart": cli_restart, "apply": cli_apply,
              "routes": cli_routes, "adopt": cli_adopt, "new-sshuttle": cli_new_sshuttle, "delete": cli_delete, "secrets": cli_secrets,
              "logs": cli_logs, "autostart": cli_autostart, "sudoers": cli_sudoers, "list": cli_list, "foreign": cli_foreign, "status": cli_status,
-             "probes": cli_probes, "export": cli_export, "import": cli_import, "dns": cli_dns, "dnsproxy": cli_dnsproxy}
+             "probes": cli_probes, "export": cli_export, "import": cli_import, "dns": cli_dns, "dnsproxy": cli_dnsproxy, "fullprobe": cli_fullprobe}
     if args.cmd == "colors":
         reexec_into_venv_if_needed()
         return cli_colors(args)
