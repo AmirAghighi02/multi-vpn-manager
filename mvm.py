@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 BASE = Path(__file__).resolve().parent       # the code (and mvm.svg)
 # Data (configs, logs, state, venv) lives next to the script in a git checkout. A system-wide install
 # (the .deb under /usr) is read-only, so its data goes to the user's home instead. MVM_HOME overrides both.
@@ -178,6 +178,7 @@ def default_settings() -> Dict[str, Any]:
         "probe_interval": 15,                    # seconds between health-probe rounds (TUI)
         "allow_concurrent_l2tp": False,          # NM-l2tp cannot run two L2TP/IPsec VPNs at once; refuse instead of silently dropping the first
         "dns_via_vpn": True,                     # hostnames in a VPN's route list are resolved by THAT VPN's DNS (system-wide split DNS via systemd-resolved)
+        "wildcard_auto": True,                   # a bare *.domain only sends names the VPN DNS knows as internal; off = every subdomain goes via the VPN
         "dns_refresh": 300,                      # seconds before hostnames in route lists are resolved again
         "notifications": True,                   # desktop notifications (notify-send)
         "hidden_profiles": [],                   # VPN rows hidden in the TUI list
@@ -383,7 +384,10 @@ def norm_entry(tok: str) -> Optional[str]:
     tok = str(tok).strip()
     if not tok:
         return None
-    if is_wild(tok):
+    if tok.startswith("!"):
+        rest = tok[1:].strip().lower().rstrip(".")
+        return "!" + rest if (is_glob(rest) or is_host(rest)) else None
+    if is_glob(tok):
         return tok.lower().rstrip(".")
     if is_host(tok):
         return tok.lower().rstrip(".")
@@ -411,15 +415,109 @@ def is_host(entry: str) -> bool:
     return bool(HOST_RX.match(e)) and not re.search(r"\.\d+$", e)
 
 
+_GLOB_CHARS = re.compile(r"^[A-Za-z0-9_*?.-]+$")
+
+
+def glob_suffix(entry: str) -> Optional[str]:
+    """the fixed domain a glob hangs on: '*.example.com' / 'pam*.example.com' -> 'example.com', '*.corp.example.com' -> 'corp.example.com'.
+    None if it is not a domain glob (needs a wildcard part and a fixed domain of at least two labels)"""
+    e = (entry or "").strip().rstrip(".").lower()
+    if not e or not _GLOB_CHARS.match(e) or not re.search(r"[*?]", e) or re.fullmatch(r"[\d.*/-]+", e):
+        return None                                  # IP wildcards (10.1.2.*) are handled as ranges
+    labels = e.split(".")
+    if any(not x for x in labels):
+        return None
+    fixed: List[str] = []
+    for x in reversed(labels):
+        if "*" in x or "?" in x:
+            break
+        fixed.append(x)
+    if len(fixed) < 2 or len(fixed) == len(labels):
+        return None
+    suffix = ".".join(reversed(fixed))
+    return suffix if HOST_RX.match(suffix) and not re.search(r"\.\d+$", suffix) else None
+
+
+def is_glob(entry: str) -> bool:
+    return glob_suffix(entry) is not None
+
+
+def is_exclude(entry: str) -> bool:
+    e = (entry or "").strip()
+    return e.startswith("!") and (is_glob(e[1:]) or is_host(e[1:].strip().lower().rstrip(".")))
+
+
+def is_pattern(entry: str) -> bool:
+    return is_glob(entry) or is_exclude(entry)
+
+
 def is_wild(entry: str) -> bool:
-    """'*.example.com': every subdomain of a domain. It steers DNS through the VPN; it has no IPs of its own"""
-    e = (entry or "").strip().rstrip(".")
-    return e.startswith("*.") and bool(HOST_RX.match(e[2:])) and not re.search(r"\.\d+$", e)
+    """a bare '*.example.com': every subdomain, decided per name (auto) unless settings.wildcard_auto is off"""
+    e = (entry or "").strip().rstrip(".").lower()
+    return e.startswith("*.") and glob_suffix(e) == e[2:]
 
 
 def wild_domains(entries: List[str]) -> List[str]:
-    """the domains behind the wildcard entries ('*.a.example.com' -> 'a.example.com')"""
-    return [n[2:] for n in (norm_entry(str(e)) for e in entries or []) if n and is_wild(n)]
+    """DNS domains that must be steered through the VPN's DNS for these glob entries (excludes need none)"""
+    out: List[str] = []
+    for e in entries or []:
+        n = norm_entry(str(e))
+        d = glob_suffix(n) if n and not n.startswith("!") else None
+        if d and d not in out:
+            out.append(d)
+    return out
+
+
+def glob_match(pattern: str, name: str) -> bool:
+    import fnmatch
+    return fnmatch.fnmatchcase(name.lower().rstrip("."), pattern.lower())
+
+
+@dataclass
+class WildRules:
+    """who goes through the VPN: excludes always win, then includes (exact names and globs), then the bare wildcards (auto / all)"""
+    excludes: List[str] = field(default_factory=list)
+    includes: List[str] = field(default_factory=list)
+    autos: List[str] = field(default_factory=list)       # domains behind bare '*.domain' entries
+    auto_on: bool = True
+
+    def static(self, name: str) -> Tuple[Optional[str], str]:
+        """('vpn'|'public', reason) when the rules decide, (None, '') when the name needs the auto check"""
+        for p in self.excludes:
+            if glob_match(p, name):
+                return "public", "excluded by !%s" % p
+        for p in self.includes:
+            if glob_match(p, name):
+                return "vpn", "included by %s" % p
+        for d in self.autos:
+            if name.lower().endswith("." + d):
+                return (None, "") if self.auto_on else ("vpn", "wildcard *.%s (auto detection is off)" % d)
+        return "public", "not covered by any rule"
+
+
+def build_rules(entries: List[str], auto_on: bool = True) -> WildRules:
+    r = WildRules(auto_on=auto_on)
+    for e in entries or []:
+        n = norm_entry(str(e))
+        if not n:
+            continue
+        if n.startswith("!"):
+            r.excludes.append(n[1:])
+        elif is_wild(n):
+            r.autos.append(n[2:])
+        elif is_glob(n) or is_host(n):
+            r.includes.append(n)
+    return r
+
+
+def rule_label(entry: str) -> str:
+    """what an entry does, for the routes table / map"""
+    n = norm_entry(entry) or entry
+    if n.startswith("!"):
+        return "never via the VPN"
+    if is_wild(n):
+        return "auto: only names the VPN DNS knows as internal" if load_settings().get("wildcard_auto", True) else "every subdomain via the VPN"
+    return "always via the VPN"
 
 
 # ---------------------------------------------------------------- hostname resolution (cached)
@@ -601,8 +699,8 @@ def expand_entry(entry: str, resolve: bool = True) -> List[str]:
     n = norm_entry(entry)
     if not n:
         return []
-    if is_wild(n):
-        return []                      # no IPs: only DNS is steered (see apply_dns)
+    if is_pattern(n):
+        return []                      # no IPs of its own: DNS is steered and the answers are routed (see run_dnsproxy)
     if is_host(n):
         ips = resolve_host(n)[0] if resolve else cached_host(n)
         return ["%s/32" % ip for ip in ips]
@@ -641,8 +739,8 @@ def entry_label(entry: str) -> str:
     if is_range(n):
         lo, hi = (ipaddress.IPv4Address(x) for x in n.split("-"))
         return "%s – %s (%d IPs)" % (lo, hi, int(hi) - int(lo) + 1)
-    if is_wild(n):
-        return "%s (DNS via the VPN)" % n
+    if is_pattern(n):
+        return "%s (%s)" % (n, rule_label(n))
     if is_host(n):
         ips = cached_host(n)
         return "%s (%s)" % (n, ("%d IP%s" % (len(ips), "" if len(ips) == 1 else "s")) if ips else "not resolved yet")
@@ -681,9 +779,9 @@ def validate_config(c: Dict[str, Any], others: Optional[List[Dict[str, Any]]] = 
     for r in routes:
         n = norm_entry(str(r))
         if not n:
-            iss.append(Issue("error", "invalid entry %r (IP, CIDR, a.b.c.d-e.f.g.h, a.b.c.d-N, a.b.c.*, a hostname, or *.domain)" % r, "routes"))
+            iss.append(Issue("error", "invalid entry %r (IP, CIDR, a.b.c.d-e.f.g.h, a.b.c.d-N, a.b.c.*, a hostname, *.domain / a glob like pam*.domain, or !name to exclude)" % r, "routes"))
             continue
-        if is_host(n) or is_wild(n):
+        if is_host(n) or is_pattern(n):
             continue   # resolved when routes are applied (and re-resolved every dns_refresh seconds); a wildcard only steers DNS
         exp = expand_entry(n)
         if any(x.endswith("/0") for x in exp):
@@ -1520,23 +1618,89 @@ def _learnable(ip: str) -> bool:
     return not (a.is_loopback or a.is_unspecified or a.is_multicast or a.is_link_local) and not _is_fake_ip(ip)
 
 
+def parse_question(pkt: bytes) -> Optional[Tuple[str, int]]:
+    """(lower-case name, qtype) of the first question in a raw DNS query"""
+    import struct
+    if len(pkt) < 17:
+        return None
+    i, labels = 12, []
+    while i < len(pkt) and pkt[i]:
+        n = pkt[i]
+        if n & 0xC0 or i + 1 + n > len(pkt):
+            return None
+        labels.append(pkt[i + 1:i + 1 + n].decode("ascii", "replace").lower())
+        i += 1 + n
+    if i + 5 > len(pkt):
+        return None
+    return ".".join(labels), struct.unpack(">H", pkt[i + 1:i + 3])[0]
+
+
+_PRIVATE_NETS = [ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
+
+
+def _private_ip(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in _PRIVATE_NETS)
+
+
+def public_dns_servers(vpn_iface: str = "") -> List[str]:
+    """the DNS servers the system uses WITHOUT the VPN, as 'ip' / 'ip:port': the global resolver first (it may be a local proxy such as a TUN
+    client), then the DNS of every non-tunnel link. Read from `resolvectl dns` (no root needed)."""
+    rc, o, _ = sh(["resolvectl", "dns"], timeout=6)
+    if rc != 0:
+        return []
+    tun = {n for n, i in interfaces().items() if i.kind in TUNNEL_KINDS} | ({vpn_iface} if vpn_iface else set())
+    glob_: List[str] = []
+    links: List[str] = []
+    for line in o.splitlines():
+        m = re.match(r"^(Global|Link \d+ \((\S+)\)):\s*(.*)$", line.strip())
+        if not m:
+            continue
+        if m.group(2) and m.group(2) in tun:
+            continue
+        for tok in m.group(3).split():
+            t = tok.split("%")[0].split("#")[0]
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+(:\d+)?", t):
+                (glob_ if m.group(1) == "Global" else links).append(t)
+    return list(dict.fromkeys(glob_ + links))
+
+
 def run_dnsproxy(name: str, iface: str, gw: str, port: int, upstreams: List[str], covered: List[str],
-                 stop: Optional[threading.Event] = None, settings: Optional[Dict[str, Any]] = None) -> int:
-    """local DNS forwarder for a VPN's wildcard domains. systemd-resolved sends those lookups here; each one is forwarded to the VPN's
-    DNS, and every IPv4 answer is routed through the tunnel (/32 + policy rule) BEFORE the reply goes back, so the first connection works.
-    The learned routes live in state/<vpn>.learned and are removed on `down`."""
+                 stop: Optional[threading.Event] = None, settings: Optional[Dict[str, Any]] = None,
+                 rules: Optional[WildRules] = None, public: Optional[List[str]] = None) -> int:
+    """local DNS forwarder for a VPN's wildcard / glob domains. systemd-resolved sends those lookups here and for EACH name it decides:
+      via the VPN  -> forwarded to the VPN's DNS, every IPv4 answer is routed through the tunnel (/32 + policy rule) BEFORE the reply goes back
+      direct       -> forwarded to the system's normal DNS, nothing is routed
+    Precedence: !exclude, then exact names / globs, then the bare wildcard (auto: the VPN DNS answers an internal address, or knows a name the
+    public DNS does not). Decisions and learned routes live in state/<vpn>.learned (shown in the map) and are removed on `down`."""
     settings = settings if settings is not None else load_settings()
     stop = stop or threading.Event()
+    public = list(public or [])
+    ttl = float(settings.get("wildcard_ttl", 300))
     nets = [ipaddress.ip_network(x, strict=False) for x in covered]
     lock = threading.Lock()
     old = load_learned(name)
     keep = old if old.get("iface") == iface else {}
-    data: Dict[str, Any] = {"pid": os.getpid(), "port": port, "iface": iface, "routes": list(keep.get("routes", [])), "rules": list(keep.get("rules", []))}
+    data: Dict[str, Any] = {"pid": os.getpid(), "port": port, "iface": iface, "public": public, "routes": list(keep.get("routes", [])),
+                            "rules": list(keep.get("rules", [])), "domains": dict(keep.get("domains", {}))}
     known = {r["dst"] for r in data["routes"]}
+    decided: Dict[str, Tuple[str, str, float]] = {}
+    inflight: Dict[str, threading.Event] = {}
     sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sk.bind(("127.0.0.1", port))
     sk.settimeout(1.0)
-    atomic_write(learned_path(name), json.dumps(data, indent=1) + "\n")
+
+    def save() -> None:
+        doms = data["domains"]
+        if len(doms) > 1000:
+            for k in sorted(doms, key=lambda x: doms[x].get("ts", 0))[:len(doms) - 1000]:
+                doms.pop(k, None)
+        atomic_write(learned_path(name), json.dumps(data, indent=1) + "\n")
+
+    save()
 
     def add(ip: str) -> None:
         dst = "%s/32" % ip
@@ -1554,22 +1718,97 @@ def run_dnsproxy(name: str, iface: str, gw: str, port: int, upstreams: List[str]
             if priv([IP, "-4", "rule", "add", "to", dst, "lookup", "main", "priority", str(RULE_PRIO)])[0] == 0:
                 data["rules"].append(dst)
 
+    def ask(srvs: List[str], host: str, out: List[str]) -> None:
+        for srv in srvs:
+            r = _udp_dns_a(host, srv, timeout=2.5)
+            if r:
+                out.extend(r)
+                return
+
+    def auto_decide(host: str) -> Tuple[str, str]:
+        v_ips: List[str] = []
+        p_ips: List[str] = []
+        ts = [threading.Thread(target=ask, args=(upstreams, host, v_ips), daemon=True)]
+        if public:
+            ts.append(threading.Thread(target=ask, args=(public, host, p_ips), daemon=True))
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(6)
+        internal = [ip for ip in v_ips if _private_ip(ip)]
+        if internal:
+            return "vpn", "internal address %s from the VPN DNS" % internal[0]
+        if not v_ips:
+            return "public", "the VPN DNS has no record"
+        if not public:
+            return "vpn", "no public DNS found to compare with (VPN DNS answered %s)" % v_ips[0]
+        if not p_ips:
+            return "vpn", "only the VPN DNS knows this name (%s)" % v_ips[0]
+        return "public", "public name (the VPN DNS answered %s, a public address)" % v_ips[0]
+
+    def decide(host: str) -> Tuple[str, str]:
+        if rules is None:
+            return "vpn", "all names"
+        v, why = rules.static(host)
+        return (v, why) if v else auto_decide(host)
+
+    def verdict(host: str) -> Tuple[str, str]:
+        with lock:
+            ent = decided.get(host)
+            if ent and time.time() - ent[2] < ttl:
+                return ent[0], ent[1]
+            ev = inflight.get(host)
+            mine = ev is None
+            if mine:
+                ev = inflight[host] = threading.Event()
+        if not mine:
+            ev.wait(10)
+            with lock:
+                ent = decided.get(host)
+            return (ent[0], ent[1]) if ent else ("vpn", "decision pending")
+        try:
+            v, why = decide(host)
+        except Exception as e:                          # never leave a lookup hanging on a bug
+            v, why = "vpn", "decision failed: %s" % e
+        with lock:
+            decided[host] = (v, why, time.time())
+            prev = data["domains"].get(host, {})
+            data["domains"][host] = {"verdict": v, "reason": why, "ips": prev.get("ips", []), "ts": int(time.time())}
+            save()
+            inflight.pop(host, None)
+        ev.set()
+        return v, why
+
+    def note_ips(host: str, ips: List[str]) -> None:
+        with lock:
+            ent = data["domains"].get(host)
+            if ent is not None and sorted(ent.get("ips", [])) != sorted(ips) and ips:
+                ent["ips"] = sorted(ips)
+                save()
+
     def handle(pkt: bytes, addr: Any) -> None:
+        q = parse_question(pkt)
+        v, _why = verdict(q[0]) if q else ("vpn", "unparsed query")
         resp = None
-        for srv in upstreams:
+        for srv in (upstreams if v == "vpn" else (public or upstreams)):
             resp = _udp_forward(pkt, srv)
             if resp:
                 break
+        if resp is None and v == "public" and public:
+            resp, v = _udp_forward(pkt, upstreams[0]) if upstreams else None, "public-fallback"
         if resp is None:
             return                                   # resolved retries / falls back to the next DNS server
-        fresh = [ip for ip in _parse_a_answers(resp)
-                 if _learnable(ip) and "%s/32" % ip not in known and not any(ipaddress.ip_address(ip) in n for n in nets)]
-        if fresh:
-            with lock:
-                for ip in fresh:
-                    if "%s/32" % ip not in known:
-                        add(ip)
-                atomic_write(learned_path(name), json.dumps(data, indent=1) + "\n")
+        ips = _parse_a_answers(resp)
+        if q and ips:
+            note_ips(q[0], ips)
+        if v == "vpn":
+            fresh = [ip for ip in ips if _learnable(ip) and "%s/32" % ip not in known and not any(ipaddress.ip_address(ip) in n for n in nets)]
+            if fresh:
+                with lock:
+                    for ip in fresh:
+                        if "%s/32" % ip not in known:
+                            add(ip)
+                    save()
         try:
             sk.sendto(resp, addr)
         except OSError:
@@ -1604,7 +1843,7 @@ def stop_dnsproxy(name: str) -> None:
             time.sleep(0.1)
 
 
-def start_dnsproxy(name: str, iface: str, gw: str, upstreams: List[str]) -> int:
+def start_dnsproxy(name: str, iface: str, gw: str, upstreams: List[str], public: Optional[List[str]] = None) -> int:
     """(re)start the forwarder for one VPN; returns its loopback port, 0 if it did not come up"""
     stop_dnsproxy(name)
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1612,7 +1851,8 @@ def start_dnsproxy(name: str, iface: str, gw: str, upstreams: List[str]) -> int:
     port = probe.getsockname()[1]
     probe.close()
     LOGS.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, str(Path(__file__).resolve()), "dnsproxy", name, iface, gw or "-", str(port)] + upstreams
+    cmd = [sys.executable, str(Path(__file__).resolve()), "dnsproxy", "--public", ",".join(public or []) or "-",
+           name, iface, gw or "-", str(port)] + upstreams
     with open(LOGS / ("%s.dnsproxy.log" % name), "ab") as lg:
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lg, stderr=lg, start_new_session=True)
     for _ in range(40):
@@ -1662,7 +1902,7 @@ def apply_dns(c: Dict[str, Any], iface: str, servers: List[str], say: Say, gw: s
     port = 0
     if wild_domains(c.get("routes", [])):
         # wildcard domains: a local forwarder routes every IP the VPN's DNS answers through the tunnel
-        port = start_dnsproxy(c["name"], iface, gw, [x for x in servers if x != "127.0.0.1"])
+        port = start_dnsproxy(c["name"], iface, gw, [x for x in servers if x != "127.0.0.1"], public_dns_servers(iface))
         if not port:
             say("wildcard DNS forwarder did not start: answers will resolve via the VPN but their IPs are not auto-routed (see logs/%s.dnsproxy.log)" % c["name"], "WARN")
     rc1, _, e1 = priv(["resolvectl", "dns", iface] + (["127.0.0.1:%d" % port] if port else []) + servers)
@@ -2936,8 +3176,11 @@ def render_vpn_detail(s: VpnStatus, history: Optional[List[float]] = None, lat: 
         for h in host_entries((s.cfg or {}).get("routes", [])):
             if not cached_host(h):
                 rt.add_row(Text("?", style=C_YELLOW), h, "-", Text("not resolved yet (resolves when the VPN comes up)", style=C_YELLOW))
-        for w in wild_domains((s.cfg or {}).get("routes", [])):
-            rt.add_row(Text("~", style=C_CYAN), "*." + w, "DNS", Text("every subdomain resolves via the VPN's DNS (add IPs/ranges or exact names to route the traffic)", style=C_MUTED))
+        for e_ in (s.cfg or {}).get("routes", []):
+            pn = norm_entry(str(e_))
+            if pn and is_pattern(pn):
+                rt.add_row(Text("!" if pn.startswith("!") else "~", style=C_ORANGE if pn.startswith("!") else C_CYAN), pn, "DNS",
+                           Text(rule_label(pn), style=C_MUTED))
         for lr in load_learned(s.name).get("routes", []):
             rt.add_row(Text("~", style=C_CYAN), short_route(lr["dst"]), "%s%s" % (lr["dev"], (" → " + lr["via"]) if lr.get("via") else ""),
                        Text("learned from wildcard DNS", style=C_MUTED))
@@ -3007,6 +3250,24 @@ def render_graph(statuses: List[VpnStatus], fs: List[Foreign]):
         for h in host_entries((s.cfg or {}).get("routes", [])):
             if not cached_host(h):
                 node.add(Text("⌂ host %s  (not resolved yet)" % h, style=C_YELLOW))
+        pats = [pn for pn in (norm_entry(str(e_)) for e_ in (s.cfg or {}).get("routes", [])) if pn and is_pattern(pn)]
+        if pats:
+            doms = load_learned(s.name).get("domains", {}) if s.state != "down" else {}
+            via = sorted(k for k, v in doms.items() if v.get("verdict") == "vpn")
+            direct = sorted(k for k, v in doms.items() if v.get("verdict") == "public")
+            wn = node.add(Text("~ domain rules  ·  %d via the VPN · %d direct" % (len(via), len(direct)), style="bold " + C_CYAN))
+            for pn in pats:
+                wn.add(Text("%s  —  %s" % (pn, rule_label(pn)), style=C_ORANGE if pn.startswith("!") else C_MUTED))
+            vn = wn.add(Text("✔ via the VPN (%d)" % len(via), style="bold " + C_GREEN))
+            for d_ in via[:300]:
+                e_ = doms[d_]
+                vn.add(Text("%s  →  %s" % (d_, ", ".join(e_.get("ips", [])) or "-"), style=C_GREEN).append("   " + e_.get("reason", ""), style=C_MUTED))
+            dn = wn.add(Text("⇢ direct, not via the VPN (%d)" % len(direct), style="bold " + C_BLUE))
+            for d_ in direct[:300]:
+                e_ = doms[d_]
+                dn.add(Text("%s  →  %s" % (d_, ", ".join(e_.get("ips", [])) or "-"), style=C_BLUE).append("   " + e_.get("reason", ""), style=C_MUTED))
+            if not doms:
+                wn.add(Text("no names seen yet: they appear here as they are looked up while the VPN is up", style="italic " + C_MUTED))
     for f in fs:
         lab = Text("◇ %s  %s" % (f.name, f.state), style=C_ORANGE if f.owns_default else (C_GREEN if f.state == "connected" else C_MUTED))
         if f.ifaces:
@@ -3403,7 +3664,10 @@ def cli_import(args) -> int:
 def cli_dnsproxy(args) -> int:
     c = next((x for x in load_configs() if x["name"] == args.name), None)
     covered = expand_routes((c or {}).get("routes", []))
-    return run_dnsproxy(args.name, args.iface, "" if args.gw == "-" else args.gw, int(args.port), list(args.upstream), covered)
+    rules = build_rules((c or {}).get("routes", []), bool(load_settings().get("wildcard_auto", True)))
+    public = [x for x in (args.public or "").split(",") if x and x != "-"]
+    return run_dnsproxy(args.name, args.iface, "" if args.gw == "-" else args.gw, int(args.port), list(args.upstream), covered,
+                        rules=rules, public=public)
 
 
 def cli_dns(args) -> int:
@@ -3975,6 +4239,8 @@ def make_app():
                         yield Input(id="set-probe_interval", type="integer")
                         yield Label("Re-resolve hostnames in route lists every … seconds (changed IPs are re-applied automatically)")
                         yield Input(id="set-dns_refresh", type="integer")
+                        yield Label("Wildcard domains (*.example.com): auto-detect which names are internal. Off = every subdomain goes via the VPN (applies on next up / apply)")
+                        yield Switch(id="set-wildcard_auto")
                         yield Label("Desktop notifications (drops, lost routes, failing probes, recoveries) — can be turned off per VPN in Edit")
                         yield Switch(id="set-notifications")
                         yield Label("Up / down progress")
@@ -4742,6 +5008,7 @@ def make_app():
             self.q("#set-colors", Select).value = s.get("colors", "auto") if s.get("colors", "auto") in ("auto", "truecolor", "256", "16") else "auto"
             for k in ("probe_interval", "dns_refresh"):
                 self.q("#set-" + k, Input).value = str(s.get(k, ""))
+            self.q("#set-wildcard_auto", Switch).value = bool(s.get("wildcard_auto", True))
             self.q("#set-notifications", Switch).value = bool(s.get("notifications", True))
             self.q("#set-op_view", Select).value = s.get("op_view", "inline") if s.get("op_view") in ("inline", "popup") else "inline"
             pv = Text("\nsudoers rule that `Install sudoers` writes to %s:\n" % SUDOERS_FILE, style="bold " + C_PURPLE)
@@ -4758,6 +5025,7 @@ def make_app():
             s["policy_rules"] = self.q("#set-policy_rules", Switch).value
             cv = self.q("#set-colors", Select).value
             s["colors"] = cv if isinstance(cv, str) else "auto"
+            s["wildcard_auto"] = self.q("#set-wildcard_auto", Switch).value
             s["notifications"] = self.q("#set-notifications", Switch).value
             ov = self.q("#set-op_view", Select).value
             s["op_view"] = ov if isinstance(ov, str) else "inline"
@@ -4866,6 +5134,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     im.add_argument("file")
     im.add_argument("--overwrite", action="store_true", help="replace configs with the same name")
     dp = sub.add_parser("dnsproxy", help=argparse.SUPPRESS)   # internal: started by `up` for wildcard domains
+    dp.add_argument("--public", default="-")
     dp.add_argument("name")
     dp.add_argument("iface")
     dp.add_argument("gw")

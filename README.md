@@ -100,7 +100,9 @@ A routes file has one entry per line. `#` comments, commas and spaces are fine.
 | `10.0.0.5-10.0.0.20` or `10.0.0.5 - 10.0.0.20` | IP range, inclusive |
 | `10.0.0.5-20` | shorthand: the last octet changes |
 | `10.1.2.*` / `10.1.*.*` | wildcard, the same as `/24` / `/16` |
-| `*.example.com` | domain wildcard: every subdomain's DNS lookup goes through the VPN's DNS (systemd-resolved routing domain), and a small local forwarder (`mvm dnsproxy`, started by `up`/`apply`, stopped by `down`) routes every IPv4 address the VPN's DNS answers through the tunnel before the answer is returned (`/32` + policy rule; listed as "learned" in the routes table). The bare `example.com` is not covered; list it separately |
+| `*.example.com` | domain wildcard, **decided per name** (auto, the default): a name goes through the VPN only if the VPN's DNS answers it with a private address (10/8, 172.16/12, 192.168/16, 100.64/10) or knows it while the public DNS does not. Everything else resolves normally, straight, and is not routed. Turn auto off in Settings (`wildcard_auto`) and the wildcard sends every subdomain through the VPN. The bare `example.com` is not covered; list it separately |
+| `pam*.example.com`, `*.corp.example.com`, `a?.example.com` | glob: every matching name always goes through the VPN (no auto check). `*` spans dots |
+| `!api.example.com`, `!*.public.example.com` | exclude: matching names never go through the VPN (win over every other rule) |
 | `git.example.com` | hostname: every IPv4 address it resolves to (`/32` each), refreshed automatically |
 
 Ranges are kept in the config exactly as you wrote them. When routes are applied, each range is split into
@@ -216,3 +218,7 @@ Example `configs/office.json`:
 | sshuttle exits immediately | `mvm doctor NAME --deep`: SSH key login (use `ssh-copy-id`), Python on the remote, sudoers rule |
 | Colours look banded or peach | `python3 mvm.py colors`; start with `--colors truecolor`, or `--colors 256` if the terminal has no 24-bit support |
 | No journal lines in Logs | `sudo usermod -aG systemd-journal $USER`, then log out and back in |
+
+### How wildcard / glob domains work
+
+The domain behind a wildcard (`example.com`) is set as a systemd-resolved routing domain on the VPN interface, pointing at a small local forwarder (`mvm dnsproxy`, started by `up` / `apply`, stopped by `down`). For every name it decides: **via the VPN** (forwarded to the VPN's DNS, and each IPv4 answer is routed through the tunnel before the reply, `/32` + policy rule) or **direct** (forwarded to the system's normal DNS, nothing routed). Precedence: `!exclude`, then exact names and globs, then the bare wildcard (auto). Decisions are cached for 5 minutes and shown in the **Routing map** tab: one list of names via the VPN, one of names kept direct, each with its reason.
