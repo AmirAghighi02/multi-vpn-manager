@@ -71,6 +71,8 @@ The rule allows, without a password:
 
 - `ip route *`, `ip -4 route *`, `ip -4 rule *` and `ip link delete *`, used to add and remove routes, rules and leftover ppp links
 - sshuttle's own firewall helper, exactly as printed by `sshuttle --sudoers-no-modify`
+- `resolvectl dns|domain|revert` on VPN interfaces only (`ppp*`, `tun*`, `tap*`, `wg*`) and `resolvectl flush-caches`, for split DNS
+- `tee /etc/hosts` (exactly that file), to pin hostname routes while their VPN is up (see below)
 
 Use `mvm sudoers show` to preview it and `mvm sudoers check` to test it. To remove it: `sudo rm /etc/sudoers.d/multi-vpn-manager`.
 
@@ -169,6 +171,20 @@ When a VPN comes up:
 5. If you re-apply routes to a running VPN, routes you have since removed from its config are deleted too.
 6. Everything it added is recorded in `state/<vpn>.json`. **Down removes only those routes and rules.**
    If another VPN that's still up claims the same IPs, they are handed back to it.
+7. Hostnames in the route list are pinned in `/etc/hosts` (lines tagged `# mvm:<vpn>`) and unpinned on down.
+   Windscribe's firewall (and other VPNs' DNS-leak protection) drops DNS queries to every resolver except its own,
+   which includes the VPN's DNS server. The routes still work, but the name would not resolve. The pin means the name
+   never needs that DNS server. Turn it off with `"hosts_pin": false` in `settings.json`.
+   If `mvm doctor` says the sudoers rule is out of date, run `mvm sudoers install` again.
+8. When another VPN app is detected, NetworkManager VPNs are attached to a dummy interface instead of your network card
+   (the NM connection `mvm-anchor`, interface `mvm0`, with no addresses and no routes).
+   NetworkManager normally lists a VPN as a connection *of your network card*. Windscribe names the current network
+   after `nmcli … c show`, so it sees the network change to the VPN's name and reconnects its tunnel, blocking all
+   traffic for a few seconds, on every VPN up and every VPN down. With the anchor, the network card keeps its own name.
+   NetworkManager then no longer adds the route to the VPN server itself, so mvm adds one through the physical gateway,
+   but only if the server would otherwise go into another VPN's tunnel. It's removed on down.
+   Set `"nm_anchor"` in `settings.json` to `always`, `never` or `auto` (the default). To remove the anchor:
+   `nmcli connection delete mvm-anchor`.
 
 Also:
 

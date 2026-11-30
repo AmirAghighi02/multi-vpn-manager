@@ -180,6 +180,9 @@ def default_settings() -> Dict[str, Any]:
         "dns_via_vpn": True,                     # hostnames in a VPN's route list are resolved by THAT VPN's DNS (system-wide split DNS via systemd-resolved)
         "wildcard_auto": True,                   # a bare *.domain only sends names the VPN DNS knows as internal; off = every subdomain goes via the VPN
         "dns_refresh": 300,                      # seconds before hostnames in route lists are resolved again
+        "hosts_pin": True,                       # while a VPN is up, pin its hostname routes in /etc/hosts (works even when another VPN blocks this VPN's DNS)
+        "nm_anchor": "auto",                     # auto | always | never: attach NM VPNs to the dummy NIC mvm0 instead of the real one, so other VPN apps
+                                                 # (Windscribe, …) don't see a "network change" and reconnect. auto = only when another VPN is detected
         "notifications": True,                   # desktop notifications (notify-send)
         "hidden_profiles": [],                   # VPN rows hidden in the TUI list
         "op_view": "inline",                     # inline (progress in the row) | popup (live log dialog)
@@ -263,13 +266,15 @@ def which(name: str, *fallbacks: str) -> Optional[str]:
 IP = which("ip", "/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip") or "ip"
 NMCLI = which("nmcli") or "nmcli"
 KILL = which("kill", "/usr/bin/kill", "/bin/kill") or "/usr/bin/kill"
+TEE = which("tee", "/usr/bin/tee", "/bin/tee") or "/usr/bin/tee"
+HOSTS_FILE = "/etc/hosts"
 
 
-def priv(cmd: List[str], timeout: float = 15) -> Tuple[int, str, str]:
+def priv(cmd: List[str], timeout: float = 15, input: Optional[str] = None) -> Tuple[int, str, str]:
     """run a privileged command without ever prompting (sudo -n). Needs the sudoers drop-in (`mvm sudoers install`)."""
     if os.geteuid() == 0:
-        return sh(cmd, timeout)
-    return sh(["sudo", "-n"] + cmd, timeout)
+        return sh(cmd, timeout, input=input)
+    return sh(["sudo", "-n"] + cmd, timeout, input=input)
 
 
 def slug(s: str) -> str:
@@ -674,7 +679,8 @@ def resolve_host(host: str, max_age: Optional[float] = None, timeout: float = 5,
             if real:
                 break
         ips = sorted(set(real), key=lambda x: tuple(int(p) for p in x.split("."))) if real else []
-        err = "" if ips else "only fake-IP answers (TUN proxy DNS) and the VPN DNS has no record"
+        err = "" if ips else ("only fake-IP answers (TUN proxy DNS) and the VPN DNS has no record" if box_.get("ips") else
+                              "%s; the VPN's DNS did not answer either (another VPN's firewall may block it)" % (err or "no answer"))
     with _dns_lock:
         if ips:
             _dns[host] = {"ips": ips, "ts": now()}
@@ -1581,6 +1587,13 @@ def apply_routes(c: Dict[str, Any], iface: str, gw: str, settings: Dict[str, Any
         d = apply_dns(c, iface, dns_srv, say, gw)
         if d:
             rec["dns"] = d
+    if settings.get("hosts_pin", True):
+        routed = {r["dst"] for r in added}
+        pins = {h: [ip for ip in cached_host(h) if ip + "/32" in routed] for h in host_entries(c.get("routes", []))}
+        pins = {h: ips for h, ips in pins.items() if ips}
+        if pins or hosts_pinned(c["name"]):
+            if set_hosts_pins(c["name"], pins, say) and pins:
+                rec["hosts"] = sorted(pins)
     return rec
 
 
@@ -1882,6 +1895,50 @@ def remove_learned(name: str, say: Say) -> None:
         pass
 
 
+_HOSTS_TAG = re.compile(r"\s#\s*mvm:(\S+)\s*$")
+
+
+def hosts_pinned(name: str) -> List[str]:
+    """/etc/hosts lines mvm added for this VPN"""
+    try:
+        lines = Path(HOSTS_FILE).read_text().splitlines()
+    except OSError:
+        return []
+    return [ln for ln in lines if (m := _HOSTS_TAG.search(ln)) and m.group(1) == slug(name)]
+
+
+def set_hosts_pins(name: str, pins: Dict[str, List[str]], say: Say) -> bool:
+    """make /etc/hosts hold exactly `pins` (hostname -> IPs) for this VPN; lines are tagged `# mvm:<vpn>`.
+    Needed when another VPN (Windscribe, …) firewalls DNS to every resolver but its own: the routes work, but the
+    VPN's DNS server is unreachable, so the name would not resolve. /etc/hosts is answered locally, before any DNS."""
+    try:
+        cur = Path(HOSTS_FILE).read_text()
+    except OSError as e:
+        say("could not read %s: %s" % (HOSTS_FILE, e), "WARN")
+        return False
+    tag = slug(name)
+    keep = [ln for ln in cur.splitlines() if not ((m := _HOSTS_TAG.search(ln)) and m.group(1) == tag)]
+    add = ["%-15s %s  # mvm:%s" % (ip, h, tag) for h in sorted(pins) for ip in pins[h]
+           if is_host(h) and re.match(r"^\d+\.\d+\.\d+\.\d+$", ip)]
+    mine = [ln for ln in cur.splitlines() if (m := _HOSTS_TAG.search(ln)) and m.group(1) == tag]
+    if mine == add:                       # already exactly these pins: no write
+        return True
+    new = "\n".join(keep + add) + "\n"
+    if not keep or not any(re.search(r"\blocalhost\b", ln) for ln in keep):
+        say("%s looks unusual (no localhost line) — not touching it" % HOSTS_FILE, "WARN")
+        return False
+    rc, _, err = priv([TEE, HOSTS_FILE], input=new)
+    if rc != 0:
+        say("hostnames not pinned in %s: %s  (run `mvm sudoers install` once to allow it)" %
+            (HOSTS_FILE, (err.strip().splitlines() or ["?"])[0]), "WARN")
+        return False
+    if add:
+        say("pinned in %s: %s" % (HOSTS_FILE, ", ".join("%s → %s" % (h, ", ".join(pins[h])) for h in sorted(pins))), "OK")
+    else:
+        say("removed %s pins from %s" % (name, HOSTS_FILE))
+    return True
+
+
 def nm_vpn_dns(uuid: str, gw: str = "") -> List[str]:
     """DNS servers the VPN pushed (NetworkManager IP4.DNS of the active connection), then its gateway"""
     out: List[str] = []
@@ -1935,6 +1992,8 @@ def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "", vpn_dns: Option
 
 def remove_routes(name: str, say: Say) -> None:
     st = load_state(name)
+    if st.get("hosts") or hosts_pinned(name):
+        set_hosts_pins(name, {}, say)
     d = st.get("dns") or {}
     if d.get("iface") and d["iface"] in interfaces():
         priv(["resolvectl", "revert", d["iface"]])
@@ -2016,6 +2075,78 @@ def _nm_ref(c: Dict[str, Any]) -> List[str]:
     return ["uuid", c["nm_uuid"]] if c.get("nm_uuid") else ["id", c["nm_name"]]
 
 
+ANCHOR_CON, ANCHOR_IF = "mvm-anchor", "mvm0"
+
+
+def nm_anchor(p: NMProfile, settings: Dict[str, Any], say: Say) -> str:
+    """the device to activate a VPN on, or "" for NetworkManager's default (the real NIC).
+    NM lists a VPN as an active connection *of its parent device*. Apps that name the current network after
+    `nmcli -t -f NAME,DEVICE c show` (Windscribe does) then see the NIC's network change to the VPN's name and
+    reconnect their own tunnel, which blocks all traffic for a few seconds, on every up and every down.
+    A dummy parent (mvm0, no addresses, no routes) keeps the NIC's network unchanged."""
+    mode = str(settings.get("nm_anchor", "auto")).lower()
+    if p.ctype != "vpn" or mode == "never":
+        return ""
+    if mode != "always" and not detect_foreign(set(), deep=False):
+        return ""
+    rc, out, _ = sh([NMCLI, "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
+    if rc == 0 and any(nm_split(l)[:2] == [ANCHOR_CON, ANCHOR_IF] for l in out.splitlines()):
+        return ANCHOR_IF
+    rc, out, _ = sh([NMCLI, "-t", "-f", "NAME", "connection", "show"])
+    if ANCHOR_CON not in [nm_split(l)[0] for l in out.splitlines() if l]:
+        rc, _, err = sh([NMCLI, "connection", "add", "type", "dummy", "ifname", ANCHOR_IF, "con-name", ANCHOR_CON,
+                         "ipv4.method", "disabled", "ipv6.method", "disabled", "connection.autoconnect", "yes"])
+        if rc != 0:
+            say("could not create the anchor connection %s: %s -> using the real network card" % (ANCHOR_CON, err.strip()), "WARN")
+            return ""
+        say("created NetworkManager dummy connection '%s' (%s, no IP, no routes): VPNs attach to it instead of your "
+            "network card, so other VPN apps don't see a network change (remove: nmcli connection delete %s)" % (ANCHOR_CON, ANCHOR_IF, ANCHOR_CON))
+    rc, _, err = sh([NMCLI, "--wait", "10", "connection", "up", ANCHOR_CON], timeout=15)
+    if rc != 0:
+        say("could not activate %s: %s -> using the real network card" % (ANCHOR_CON, err.strip()), "WARN")
+        return ""
+    return ANCHOR_IF
+
+
+def vpn_server_ips(p: NMProfile) -> List[str]:
+    hosts = [p.data.get("gateway", "")] if p.kind == "nm-l2tp" else [h for h, _, _ in openvpn_remotes(p.data)] if p.kind == "nm-openvpn" else []
+    ips: List[str] = []
+    for h in hosts:
+        if h:
+            try:
+                ips += [a[4][0] for a in socket.getaddrinfo(h, None, socket.AF_INET)]
+            except OSError:
+                pass
+    return list(dict.fromkeys(ips))
+
+
+def pin_server_routes(p: NMProfile, say: Say) -> List[Dict[str, str]]:
+    """on the anchor, NM no longer routes the VPN server via the real NIC. If the server would go into another
+    VPN's tunnel, route it via the physical default gateway ourselves. Returns what we added."""
+    ifs = interfaces()
+    phys = [r for r in default_routes() if r.dev in ifs and ifs[r.dev].kind not in TUNNEL_KINDS and r.dev != ANCHOR_IF]
+    if not phys:
+        return []
+    d = phys[0]
+    added: List[Dict[str, str]] = []
+    for ip in vpn_server_ips(p):
+        dev, _, _ = route_get(ip)
+        if dev and dev in ifs and ifs[dev].kind not in TUNNEL_KINDS:
+            continue                               # already goes out the real NIC (e.g. another VPN's exclusion route)
+        rc, _, err = priv(_route_cmd("add", ip + "/32", d.dev, d.via))
+        if rc == 0:
+            added.append({"dst": ip + "/32", "dev": d.dev, "via": d.via})
+            say("VPN server %s would go into %s -> routed via %s%s" % (ip, dev or "?", d.dev, (" gw " + d.via) if d.via else ""), "INFO")
+        else:
+            say("could not route VPN server %s via %s: %s" % (ip, d.dev, err.strip()), "WARN")
+    return added
+
+
+def unpin_server_routes(routes: List[Dict[str, str]]) -> None:
+    for r in routes or []:
+        priv(_route_cmd("del", r["dst"], r["dev"], r.get("via", "")))
+
+
 def _connect_nm(c: Dict[str, Any], settings: Dict[str, Any], say: Say) -> bool:
     profs = {p.uuid: p for p in nm_profiles()}
     p = profs.get(c.get("nm_uuid", "")) or next((q for q in profs.values() if q.name == c.get("nm_name")), None)
@@ -2040,13 +2171,21 @@ def _connect_nm(c: Dict[str, Any], settings: Dict[str, Any], say: Say) -> bool:
                 "starting '%s' restarts them and drops '%s'. Bring '%s' down first, or set allow_concurrent_l2tp=true "
                 "in the settings to override." % (busy[0], p.name, busy[0], busy[0]), "ERROR")
             return False
+    server_routes: List[Dict[str, str]] = list(old.get("server_routes") or []) if p.active else []
     if not p.active:
         timeout = int(settings.get("connect_timeout", 40))
-        say("nmcli connection up %s (wait up to %ss; secrets come from the GUI profile / keyring) ..." % (p.name, timeout))
-        rc, o, err = sh([NMCLI, "--wait", str(timeout), "connection", "up", "uuid", p.uuid], timeout=timeout + 10)
+        up = [NMCLI, "--wait", str(timeout), "connection", "up", "uuid", p.uuid]
+        anchor = nm_anchor(p, settings, say)
+        if anchor:
+            server_routes = pin_server_routes(p, say)
+            up += ["ifname", anchor]
+        say("nmcli connection up %s%s (wait up to %ss; secrets come from the GUI profile / keyring) ..." %
+            (p.name, (" on " + anchor) if anchor else "", timeout))
+        rc, o, err = sh(up, timeout=timeout + 10)
         for l in (o + err).strip().splitlines():
             say("nmcli: " + l, "INFO" if rc == 0 else "ERROR")
         if rc != 0:
+            unpin_server_routes(server_routes)
             if "secrets" in (o + err).lower() or "password" in (o + err).lower():
                 say("NetworkManager has no saved secret for this VPN -> use 'Secrets' (key s) to store them in the profile", "ERROR")
             for l in journal_lines(c, minutes=3, limit=12, errors_only=True):
@@ -2069,7 +2208,7 @@ def _connect_nm(c: Dict[str, Any], settings: Dict[str, Any], say: Say) -> bool:
         drop_stale(c, old, say)
     rec = apply_routes(c, iface, gw, settings, say)
     save_state(c["name"], {"iface": iface, "gw": gw, "local": local, "since": old.get("since") if p.active and old.get("iface") == iface else now(),
-                           "uuid": p.uuid, **rec})
+                           "uuid": p.uuid, "server_routes": server_routes, **rec})
     if gw:
         ms = ping(gw)
         say("gateway %s answers ping (%.0f ms)" % (gw, ms) if ms is not None else "gateway %s does not answer ping (may be filtered)" % gw,
@@ -2154,6 +2293,9 @@ def _disconnect(c: Dict[str, Any], settings: Dict[str, Any], out: Optional[Calla
         say("nmcli: " + (o + err).strip().replace("\n", " "), "OK" if rc == 0 else "WARN")
     else:
         say("not active in NetworkManager")
+    if st.get("server_routes"):
+        unpin_server_routes(st["server_routes"])
+        say("removed the route(s) to the VPN server we had added")
     if st.get("iface"):
         for _ in range(8):
             if st["iface"] not in interfaces():
@@ -2274,6 +2416,7 @@ def sudoers_text(user: Optional[str] = None) -> str:
         for dev in ("ppp*", "tun*", "tap*", "wg*"):   # split DNS only on VPN-type interfaces
             cmds += ["%s dns %s *" % (rv, dev), "%s domain %s *" % (rv, dev), "%s revert %s" % (rv, dev)]
         cmds.append("%s flush-caches" % rv)
+    cmds.append("%s %s" % (TEE, HOSTS_FILE))   # hostname pins (exact command: only /etc/hosts, nothing else)
     lines = ["# managed by multi-vpn-manager (mvm.py) -- password-less routing for split-tunnel VPNs",
              "# remove with: sudo rm %s" % SUDOERS_FILE,
              "Cmnd_Alias MVM_NET = " + ", ".join(cmds),
@@ -2284,6 +2427,19 @@ def sudoers_text(user: Optional[str] = None) -> str:
                   "Cmnd_Alias MVM_SSHUTTLE = " + sa,
                   "%s ALL=(root) NOPASSWD: MVM_SSHUTTLE" % user]
     return "\n".join(lines) + "\n"
+
+
+def sudoers_missing() -> List[str]:
+    """commands the current rule grants that the installed one does not (an older mvm installed it). [] if unknown."""
+    if os.geteuid() == 0:
+        return []
+    rc, out, _ = sh(["sudo", "-n", "-l"], timeout=8)
+    if rc != 0:
+        return []
+    have = " ".join(out.split())
+    m = re.search(r"^Cmnd_Alias MVM_NET = (.+)$", sudoers_text(), re.M)
+    need = [x.strip() for x in m.group(1).split(", ")] if m else []
+    return [x for x in need if x not in have]
 
 
 def sudoers_ok() -> Tuple[bool, str]:
@@ -2722,6 +2878,10 @@ def run_doctor(settings: Dict[str, Any], only: Optional[str] = None, deep: bool 
     ok, msg = sudoers_ok()
     add(g, "password-less routing (sudoers)", "ok" if ok else "fail", msg,
         "" if ok else "mvm sudoers install   (one-time; allows only `ip route/rule/link delete` + sshuttle's helper)", fix="" if ok else "sudoers")
+    miss = sudoers_missing() if ok else []
+    if miss:
+        add(g, "sudoers rule up to date", "warn", "installed by an older mvm; missing: %s" % ", ".join(sorted({x.split()[0].rsplit("/", 1)[-1] + " " + x.split()[1] for x in miss})),
+            "mvm sudoers install   (adds split DNS via resolvectl and /etc/hosts pins for hostname routes)", fix="sudoers")
     if any(c["kind"] == "sshuttle" for c in configs_sel):
         if not which("sshuttle"):
             add(g, "sshuttle", "fail", "not installed", "sudo apt install sshuttle")
@@ -3602,6 +3762,8 @@ def cli_sudoers(args) -> int:
         return 0
     if args.action == "check":
         print("ip:", sudoers_ok())
+        miss = sudoers_missing()
+        print("up to date:", (False, "missing: " + ", ".join(miss)) if miss else (True, "ok"))
         print("sshuttle:", sshuttle_sudo_ok())
         return 0
     print("This installs %s with:\n" % SUDOERS_FILE)
