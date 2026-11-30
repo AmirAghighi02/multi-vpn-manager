@@ -72,7 +72,10 @@ exec x-terminal-emulator -e mvm "$@"
 SH
 chmod 0755 "$PAYLOAD/usr/lib/$PKG/mvm-launch"
 
-cat > "$PAYLOAD/usr/share/applications/$PKG.desktop" <<'DESKTOP'
+# The .desktop file is named after the window's app ID (see mvm-launch): on Wayland, GNOME Shell matches a
+# window to its launcher by that name, so the window opens under the pinned icon instead of adding a second one.
+APP_ID=io.github.amiraghighi02.MultiVpnManager
+cat > "$PAYLOAD/usr/share/applications/$APP_ID.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=Multi-VPN Manager
