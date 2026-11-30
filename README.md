@@ -100,6 +100,7 @@ A routes file has one entry per line. `#` comments, commas and spaces are fine.
 | `10.0.0.5-10.0.0.20` or `10.0.0.5 - 10.0.0.20` | IP range, inclusive |
 | `10.0.0.5-20` | shorthand: the last octet changes |
 | `10.1.2.*` / `10.1.*.*` | wildcard, the same as `/24` / `/16` |
+| `*.example.com` | domain wildcard: every subdomain's DNS lookup goes through the VPN's DNS (systemd-resolved routing domain). It adds no IP routes by itself: pair it with the IPs/CIDRs/exact names you want routed. The bare `example.com` is not covered; list it separately |
 | `git.example.com` | hostname: every IPv4 address it resolves to (`/32` each), refreshed automatically |
 
 Ranges are kept in the config exactly as you wrote them. When routes are applied, each range is split into

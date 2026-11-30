@@ -383,6 +383,8 @@ def norm_entry(tok: str) -> Optional[str]:
     tok = str(tok).strip()
     if not tok:
         return None
+    if is_wild(tok):
+        return tok.lower().rstrip(".")
     if is_host(tok):
         return tok.lower().rstrip(".")
     b = _range_bounds(tok)
@@ -407,6 +409,17 @@ def is_host(entry: str) -> bool:
     if re.fullmatch(r"[\d.*/-]+", e):   # IPs, CIDRs, ranges, wildcards: never a hostname
         return False
     return bool(HOST_RX.match(e)) and not re.search(r"\.\d+$", e)
+
+
+def is_wild(entry: str) -> bool:
+    """'*.example.com': every subdomain of a domain. It steers DNS through the VPN; it has no IPs of its own"""
+    e = (entry or "").strip().rstrip(".")
+    return e.startswith("*.") and bool(HOST_RX.match(e[2:])) and not re.search(r"\.\d+$", e)
+
+
+def wild_domains(entries: List[str]) -> List[str]:
+    """the domains behind the wildcard entries ('*.a.example.com' -> 'a.example.com')"""
+    return [n[2:] for n in (norm_entry(str(e)) for e in entries or []) if n and is_wild(n)]
 
 
 # ---------------------------------------------------------------- hostname resolution (cached)
@@ -574,6 +587,8 @@ def expand_entry(entry: str, resolve: bool = True) -> List[str]:
     n = norm_entry(entry)
     if not n:
         return []
+    if is_wild(n):
+        return []                      # no IPs: only DNS is steered (see apply_dns)
     if is_host(n):
         ips = resolve_host(n)[0] if resolve else cached_host(n)
         return ["%s/32" % ip for ip in ips]
@@ -612,6 +627,8 @@ def entry_label(entry: str) -> str:
     if is_range(n):
         lo, hi = (ipaddress.IPv4Address(x) for x in n.split("-"))
         return "%s – %s (%d IPs)" % (lo, hi, int(hi) - int(lo) + 1)
+    if is_wild(n):
+        return "%s (DNS via the VPN)" % n
     if is_host(n):
         ips = cached_host(n)
         return "%s (%s)" % (n, ("%d IP%s" % (len(ips), "" if len(ips) == 1 else "s")) if ips else "not resolved yet")
@@ -650,10 +667,10 @@ def validate_config(c: Dict[str, Any], others: Optional[List[Dict[str, Any]]] = 
     for r in routes:
         n = norm_entry(str(r))
         if not n:
-            iss.append(Issue("error", "invalid entry %r (IP, CIDR, a.b.c.d-e.f.g.h, a.b.c.d-N, a.b.c.*, or a hostname)" % r, "routes"))
+            iss.append(Issue("error", "invalid entry %r (IP, CIDR, a.b.c.d-e.f.g.h, a.b.c.d-N, a.b.c.*, a hostname, or *.domain)" % r, "routes"))
             continue
-        if is_host(n):
-            continue   # resolved when routes are applied (and re-resolved every dns_refresh seconds)
+        if is_host(n) or is_wild(n):
+            continue   # resolved when routes are applied (and re-resolved every dns_refresh seconds); a wildcard only steers DNS
         exp = expand_entry(n)
         if any(x.endswith("/0") for x in exp):
             iss.append(Issue("error", "%s would replace the default route (not a split tunnel)" % r, "routes"))
@@ -1404,7 +1421,7 @@ def apply_routes(c: Dict[str, Any], iface: str, gw: str, settings: Dict[str, Any
     """add our split-tunnel routes; returns the state record of what we added"""
     dns_srv = nm_vpn_dns(c.get("nm_uuid", ""), gw) if settings.get("dns_via_vpn", True) else []
     dns_routes: List[str] = []
-    if dns_srv and host_entries(c.get("routes", [])):
+    if dns_srv and (host_entries(c.get("routes", [])) or wild_domains(c.get("routes", []))):
         # the VPN's DNS server must itself be reachable through the tunnel, or every lookup times out on the LAN
         for srv in dns_srv:
             if srv == gw:
@@ -1469,7 +1486,7 @@ def nm_vpn_dns(uuid: str, gw: str = "") -> List[str]:
 
 def apply_dns(c: Dict[str, Any], iface: str, servers: List[str], say: Say) -> Dict[str, Any]:
     """split DNS: names in the route list are answered by the VPN's DNS (systemd-resolved routing domains on its interface)"""
-    hosts = host_entries(c.get("routes", []))
+    hosts = host_entries(c.get("routes", [])) + wild_domains(c.get("routes", []))
     if not hosts or not servers or not iface or not which("resolvectl"):
         return {}
     rc1, _, e1 = priv(["resolvectl", "dns", iface] + servers)
@@ -2737,6 +2754,8 @@ def render_vpn_detail(s: VpnStatus, history: Optional[List[float]] = None, lat: 
         for h in host_entries((s.cfg or {}).get("routes", [])):
             if not cached_host(h):
                 rt.add_row(Text("?", style=C_YELLOW), h, "-", Text("not resolved yet (resolves when the VPN comes up)", style=C_YELLOW))
+        for w in wild_domains((s.cfg or {}).get("routes", [])):
+            rt.add_row(Text("~", style=C_CYAN), "*." + w, "DNS", Text("every subdomain resolves via the VPN's DNS (add IPs/ranges or exact names to route the traffic)", style=C_MUTED))
         parts += [Text("\nroutes", style="bold " + C_PURPLE), rt]
     if events is not None:
         parts += [Text("\nevents", style="bold " + C_PURPLE), render_events(events, limit=4 if compact else 8)]
