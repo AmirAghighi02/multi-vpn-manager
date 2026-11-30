@@ -61,12 +61,12 @@ if [ -x "$SERVER" ] && command -v gdbus >/dev/null 2>&1 && command -v "$CLIENT" 
         while [ $i -lt 50 ] && ! has_owner; do sleep 0.1; i=$((i + 1)); done
     fi
     if has_owner; then
-        exec "$CLIENT" --app-id "$APP" --title="$TITLE" --geometry="$GEOM" -- mvm "$@"
+        exec "$CLIENT" --app-id "$APP" --hide-menubar --title="$TITLE" --geometry="$GEOM" -- mvm "$@"
     fi
 fi
 # no gnome-terminal-server: a plain terminal (terminal icon)
 if command -v gnome-terminal >/dev/null 2>&1; then
-    exec gnome-terminal --title="$TITLE" --geometry="$GEOM" -- mvm "$@"
+    exec gnome-terminal --hide-menubar --title="$TITLE" --geometry="$GEOM" -- mvm "$@"
 fi
 exec x-terminal-emulator -e mvm "$@"
 SH
