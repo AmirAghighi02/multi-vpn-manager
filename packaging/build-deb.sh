@@ -35,6 +35,43 @@ exec python3 /usr/lib/multi-vpn-manager/mvm.py "$@"
 SH
 chmod 0755 "$PAYLOAD/usr/bin/mvm"
 
+# Launcher for the menu entry. Every GNOME Terminal window shares the app ID org.gnome.Terminal, so the
+# dock shows the terminal icon. A gnome-terminal-server of our own, with our own app ID, gives the window
+# that ID instead; the .desktop file's StartupWMClass matches it, so the dock shows the mvm icon.
+cat > "$PAYLOAD/usr/lib/$PKG/mvm-launch" <<'SH'
+#!/bin/sh
+# usage: mvm-launch TITLE [MVM-ARGS...]
+APP=io.github.amiraghighi02.MultiVpnManager
+GEOM=170x48
+TITLE="${1:-Multi-VPN Manager}"
+[ $# -gt 0 ] && shift
+SERVER=/usr/libexec/gnome-terminal-server
+CLIENT=gnome-terminal.real                      # Ubuntu's gnome-terminal is a wrapper that always spawns a new server
+command -v "$CLIENT" >/dev/null 2>&1 || CLIENT=gnome-terminal
+
+has_owner() {
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner "$APP" 2>/dev/null | grep -q true
+}
+
+if [ -x "$SERVER" ] && command -v gdbus >/dev/null 2>&1 && command -v "$CLIENT" >/dev/null 2>&1; then
+    if ! has_owner; then
+        setsid "$SERVER" --app-id "$APP" </dev/null >/dev/null 2>&1 &
+        i=0
+        while [ $i -lt 50 ] && ! has_owner; do sleep 0.1; i=$((i + 1)); done
+    fi
+    if has_owner; then
+        exec "$CLIENT" --app-id "$APP" --title="$TITLE" --geometry="$GEOM" -- mvm "$@"
+    fi
+fi
+# no gnome-terminal-server: a plain terminal (terminal icon)
+if command -v gnome-terminal >/dev/null 2>&1; then
+    exec gnome-terminal --title="$TITLE" --geometry="$GEOM" -- mvm "$@"
+fi
+exec x-terminal-emulator -e mvm "$@"
+SH
+chmod 0755 "$PAYLOAD/usr/lib/$PKG/mvm-launch"
+
 cat > "$PAYLOAD/usr/share/applications/$PKG.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
@@ -42,8 +79,9 @@ Name=Multi-VPN Manager
 GenericName=VPN control center
 Comment=Split-tunnel NetworkManager VPNs + sshuttle
 Icon=multi-vpn-manager
-Exec=gnome-terminal --title="Multi-VPN Manager" --geometry=170x48 -- mvm --colors truecolor
+Exec=/usr/lib/multi-vpn-manager/mvm-launch "Multi-VPN Manager" --colors truecolor
 Terminal=false
+StartupWMClass=io.github.amiraghighi02.MultiVpnManager
 Categories=Network;
 Keywords=vpn;openvpn;l2tp;sshuttle;routes;network;
 StartupNotify=true
@@ -51,11 +89,11 @@ Actions=doctor;status;
 
 [Desktop Action doctor]
 Name=Troubleshoot (deep doctor)
-Exec=gnome-terminal --title="mvm doctor" --geometry=170x48 -- mvm --pause doctor --deep
+Exec=/usr/lib/multi-vpn-manager/mvm-launch "mvm doctor" --pause doctor --deep
 
 [Desktop Action status]
 Name=Status
-Exec=gnome-terminal --title="mvm status" --geometry=170x48 -- mvm status --watch
+Exec=/usr/lib/multi-vpn-manager/mvm-launch "mvm status" status --watch
 DESKTOP
 
 INSTALLED_KB="$(du -sk "$PAYLOAD" | cut -f1)"
