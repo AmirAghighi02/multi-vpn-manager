@@ -11,9 +11,14 @@ tunnels) up side by side and applies per-VPN routes and split DNS. `packaging/bu
 
 ## Releases
 - Release = bump `VERSION` in `mvm.py`, commit titled `Bump to X.Y.Z`, annotated tag `vX.Y.Z`.
-- Pushing a `v*` tag runs `release.yml`: it builds the .deb and publishes a GitHub release.
-- **The user pushes releases manually.** Claude may prepare the bump commit and tag locally, but must never
-  push the tag or the release commit. Print the push command for the user instead.
+- **The .deb is built locally**, not by GitHub: `packaging/build-deb.sh X.Y.Z dist` ->
+  `dist/multi-vpn-manager_X.Y.Z_all.deb` (check it with `dpkg-deb -f <deb> Version`).
+- **The user pushes and creates the release manually**, uploading the local .deb, without triggering the
+  GitHub workflow (`.github/workflows/release.yml` fires on any pushed `v*` tag, so it must not run for
+  these releases). Claude may prepare the bump commit, tag and local .deb, but must never push, tag remotely
+  or create the GitHub release. Print the commands for the user instead.
+- Install locally with `sudo apt install ./dist/multi-vpn-manager_X.Y.Z_all.deb` (the user runs it; sudo asks
+  for a password).
 - Never push to main, force-push or merge. Feature work goes on a branch.
 
 ## Commits
