@@ -1977,6 +1977,49 @@ def apply_dns(c: Dict[str, Any], iface: str, servers: List[str], say: Say, gw: s
     return {"iface": iface, "servers": servers, "domains": hosts, "proxy_port": port}
 
 
+def link_dns_domains(iface: str) -> Optional[set]:
+    """routing/search domains systemd-resolved currently has on iface (None if it cannot be read)"""
+    rc, o, _ = sh(["resolvectl", "domain", iface], timeout=5)
+    if rc != 0:
+        return None
+    return set(o.split(":", 1)[1].split()) if ":" in o else set()
+
+
+def dns_heal(c: Dict[str, Any], say: Say) -> bool:
+    """re-apply split DNS when it was wiped from the VPN's interface. NetworkManager owns tun/ppp devices and
+    re-pushes its own (empty) DNS config for them whenever DNS changes anywhere (another VPN coming up, a DHCP
+    renewal, ...), silently dropping what `resolvectl` set. Returns True if it had to re-apply."""
+    if not load_settings().get("dns_via_vpn", True):
+        return False
+    st = load_state(c["name"])
+    d = st.get("dns") or {}
+    iface, servers = d.get("iface"), list(d.get("servers") or [])
+    want = {"~" + h for h in d.get("domains") or []}
+    if not iface or not servers or not want or iface not in interfaces():
+        return False
+    have = link_dns_domains(iface)
+    if have is None or want <= have:
+        return False
+    port = int(d.get("proxy_port") or 0)
+    lr = load_learned(c["name"])
+    if port and lr.get("port") == port and lr.get("iface") == iface and pid_alive(lr.get("pid"), "dnsproxy"):
+        rc1, _, e1 = priv(["resolvectl", "dns", iface, "127.0.0.1:%d" % port] + servers)
+        rc2, _, e2 = priv(["resolvectl", "domain", iface] + sorted(want))
+        if rc1 or rc2:
+            say("split DNS on %s was wiped and could not be re-applied: %s" % (iface, ((e1 or e2).strip().splitlines() or ["?"])[0]), "WARN")
+            return False
+        priv(["resolvectl", "flush-caches"])
+        say("split DNS on %s had been wiped (NetworkManager reset the link) — re-applied" % iface, "WARN")
+    else:                                    # forwarder gone too: full re-apply (restarts it)
+        say("split DNS on %s had been wiped — re-applying" % iface, "WARN")
+        nd = apply_dns(c, iface, servers, say, st.get("gw", ""))
+        if not nd:
+            return False
+        st["dns"] = nd
+        save_state(c["name"], st)
+    return True
+
+
 def resolve_for_apply(c: Dict[str, Any], say: Say, gw: str = "", vpn_dns: Optional[List[str]] = None, ssh_remote: str = "") -> List[str]:
     """expand the route list for the kernel; hostnames are looked up fresh (falls back to the last known IPs)"""
     if gw and gw not in _extra_dns:
@@ -4070,6 +4113,7 @@ def cli_dnsproxy(args) -> int:
 def cli_dns(args) -> int:
     cs = [_need(args.name)] if args.name else load_configs()
     for c in cs:
+        dns_heal(c, Say(c["name"], print))
         dsrv, drem = vpn_dns_for(c)
         for h in host_entries(c.get("routes", [])):
             ips, err = resolve_host(h, max_age=0, vpn_dns=dsrv, ssh_remote=drem)
@@ -4670,7 +4714,7 @@ def make_app():
             self.set_interval(max(1, int(self.settings.get("refresh_interval", 3))), self.live_refresh)
             self.set_interval(2.0, self.poll_log)
             self.set_interval(max(5, int(self.settings.get("probe_interval", 15))), self.probe_refresh)
-            self.set_interval(60, self.dns_watch)
+            self.set_interval(20, self.dns_watch)
             self.set_interval(0.25, self.spin)
             self.set_timer(2.5, self.probe_refresh)
 
@@ -4785,9 +4829,16 @@ def make_app():
 
         @work(thread=True, exclusive=True, group="dns")
         def dns_watch(self) -> None:
-            """hostnames in route lists: re-resolve; if the IPs changed, re-apply the routes of that VPN"""
+            """split DNS wiped from a VPN's interface: re-apply it. Hostnames in route lists: re-resolve; if the IPs changed, re-apply the routes of that VPN"""
             for s_ in list(self.statuses):
-                if not s_.cfg or s_.state not in UP_STATES or s_.name in self.busy or not host_entries(s_.cfg.get("routes", [])):
+                if not s_.cfg or s_.state not in UP_STATES or s_.name in self.busy:
+                    continue
+                try:
+                    if s_.kind != "sshuttle" and dns_heal(s_.cfg, Say(s_.name)):
+                        event(s_.name, "dns", "split DNS had been wiped from the interface → re-applied")
+                except Exception as e:  # noqa: BLE001
+                    vlog(s_.name, "split DNS check failed: %r" % e, "WARN")
+                if not host_entries(s_.cfg.get("routes", [])):
                     continue
                 ch = dns_changed(s_.cfg)
                 if not ch:
