@@ -26,7 +26,7 @@ python3 mvm.py doctor   # troubleshooting; works with no packages installed
 | **Health probes** | Per VPN: `host:port` (TCP), `http(s)://url` (HTTP; any status below 500 counts as reachable) or `ping:host`. They're checked every `probe_interval` seconds while the VPN is up. A VPN whose tunnel is up but whose target doesn't answer shows as **◍ DEGRADED**. |
 | **Notifications** | Desktop notifications (`notify-send`) when a VPN drops, loses routes, has a failing probe or recovers, and for autostart results. They can be turned off globally (Settings) or per VPN (Edit → notify). Up/down that you start yourself doesn't trigger them. |
 | **Event timeline** | Up, down, drop, lost routes, recovery, probe and DNS changes, and config edits, logged in `state/events.jsonl`. Shown on the dashboard and in each VPN's detail panel, together with a latency sparkline. |
-| **Export / import** | A JSON bundle of configs, **never secrets**. Machine-specific fields (profile UUIDs, autostart) are dropped. Options strip routes/probes or SSH hosts/hostnames. On import, VPNs are linked to local GUI profiles by name. |
+| **Export / import** | A JSON bundle of configs, **no secrets** by default. Machine-specific fields (profile UUIDs, autostart) are dropped. Options strip routes/probes or SSH hosts/hostnames. On import, VPNs are linked to local GUI profiles by name. **`+ credentials`** makes a full, encrypted backup: the whole NetworkManager profile, its key/certificate files and every secret, including those kept in the desktop keyring, and restores all of it on another machine (see below). |
 | **Up / down / restart** | `nmcli` brings the GUI profile up, then the routes are added. For sshuttle, the process is started and watched. |
 | **Credentials** | Read from the GUI profile: shows whether each secret is saved in the profile, kept in the keyring, or asked every time, and whether it's actually stored. `s` saves all secrets into the profile **in one call**, because writing them one by one makes NetworkManager erase the earlier ones. Values are never shown or logged. |
 | **Status / analysis** | Interface, local IP, gateway, uptime, traffic and rate sparkline. Route health checks where each IP *really* goes right now (`ip route get`). |
@@ -45,6 +45,7 @@ python3 mvm.py doctor   # troubleshooting; works with no packages installed
 - `iproute2` (`ip`) and `sudo`
 - Optional: `sshuttle` (for SSH tunnels), `journalctl` (for system logs), `systemd --user` (for autostart)
 - The TUI uses the Python packages `textual` and `rich`. `bootstrap` installs them into `./.venv`; the CLI works without them.
+- `export --credentials` / importing such a backup also needs `cryptography`, `jeepney` and `secretstorage`. They go into the same `./.venv`, and are installed automatically the first time you use the option.
 
 ```bash
 sudo apt install network-manager network-manager-openvpn-gnome network-manager-l2tp-gnome sshuttle python3-venv
@@ -149,8 +150,8 @@ mvm.py doctor [NAME] [--deep] [--fix] [--json]
 mvm.py logs NAME [-n 80] [-f] [-j]      -j adds the system journal lines
 mvm.py probes NAME [list|add T..|rm T..|run]   T = host:port | http(s)://url | ping:host
 mvm.py dns [NAME]              resolve the hostnames in route lists now, report changed IPs
-mvm.py export [NAMES..] [-o FILE] [--strip-routes] [--strip-hosts]
-mvm.py import FILE [--overwrite]
+mvm.py export [NAMES..] [-o FILE] [--strip-routes] [--strip-hosts] [--credentials [--no-encrypt]]
+mvm.py import FILE [--overwrite] [--dry-run]     reads plain and encrypted bundles
 mvm.py graph | foreign | colors
 mvm.py autostart NAME on|off
 mvm.py sudoers [install|show|check]
@@ -191,6 +192,35 @@ Also:
 - L2TP often leaves `ppp0` behind after disconnecting. It is removed if it's still there.
 - The tunnel interface is found from the VPN's own IPv4 address. NetworkManager's `GENERAL.IP-IFACE` field is not used, because for a VPN it reports the physical network card.
 
+### Full backup with credentials
+
+`mvm export --credentials -o backup.json` (or **+ credentials** in the TUI's Export dialog) saves, for every NetworkManager VPN:
+
+- the mvm config (routes, probes, options),
+- the **whole NetworkManager profile**: OpenVPN, L2TP/IPsec, WireGuard or any other VPN plugin,
+- **every secret**, wherever it lives: stored in the profile, or held by the desktop keyring (GNOME Keyring, KWallet, KeePassXC).
+  Secrets are read the way NetworkManager itself reads them (its D-Bus API, which asks your session's secret agent). If the agent
+  does not answer, the keyring is searched directly with the attributes NetworkManager uses. A secret set to *always ask* is not
+  stored anywhere, so it can only be reported as missing,
+- the **key and certificate files** the profile points to (OpenVPN `ca` / `cert` / `key` / `tls-auth`, L2TP and 802.1x certificates).
+
+The file is **always encrypted** (scrypt key derivation, AES-256-GCM, authenticated header) with a passphrase of 8+ characters, asked
+twice, or taken from `MVM_BACKUP_PASSPHRASE` for scripts. It is written with mode 600. `--no-encrypt` writes plain text and says so.
+Run it as your normal desktop user, inside your desktop session: that is where the keyring and the secret agent are.
+
+`mvm import backup.json` recreates what is missing on the new machine (`--dry-run` shows the plan first):
+
+- the NetworkManager profile, keeping its UUID,
+- the key/certificate files, into `certs/<vpn>/` next to the other data (private, mode 600) with the profile re-pointed at them,
+- keyring secrets **back into the keyring**, with the same attributes NetworkManager's agents use, so they are found like the originals
+  (a locked keyring asks you to unlock it),
+- the mvm config, linked to the restored profile.
+
+An existing profile is left alone unless you pass `--overwrite` (then it is updated in place). A different profile that has the same
+name is refused, never deleted. Plain exports made without `--credentials` still import as before.
+
+Treat the backup like the VPN itself: anyone with the file and the passphrase can connect as you.
+
 ## Files (next to `mvm.py`)
 
 ```
@@ -200,6 +230,7 @@ state/<vpn>.probes.json  last health-probe results
 state/events.jsonl   event timeline
 state/dns-cache.json resolved hostnames
 logs/<vpn>.log       per-VPN log (rotated at 1 MB)
+certs/<vpn>/         key / certificate files restored from a backup with credentials (mode 600)
 .mvm.json            settings
 .venv/               textual + rich (created by bootstrap)
 ```

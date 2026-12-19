@@ -3,6 +3,7 @@ configs/
 state/
 logs/
 backups/
+certs/
 .mvm.json
 # python
 .venv/

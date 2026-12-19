@@ -31,9 +31,11 @@ Sub-commands: list status up down restart apply routes adopt new-sshuttle delete
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import datetime as dt
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -67,7 +69,7 @@ CONFIGS = DATA / "configs"
 LOGS = DATA / "logs"
 STATE = DATA / "state"
 BACKUPS = DATA / "backups"
-REQ_PACKAGES = ["textual>=0.86", "rich>=13.7"]
+REQ_PACKAGES = ["textual>=0.86", "rich>=13.7", "cryptography>=42", "jeepney>=0.8", "secretstorage>=3.3"]
 SUDOERS_FILE = "/etc/sudoers.d/multi-vpn-manager"
 RULE_PRIO = 30          # our `to IP lookup main` policy rules sit before foreign VPN rules
 LOG_MAX = 1_000_000
@@ -205,9 +207,13 @@ def save_settings(s: Dict[str, Any]) -> None:
 def atomic_write(path: Path, text: str, mode: Optional[int] = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp%d" % os.getpid())
-    tmp.write_text(text)
-    if mode is not None:
+    if mode is not None:   # create it private from the start: it may hold secrets, so no window with default permissions
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
         os.chmod(tmp, mode)
+    else:
+        tmp.write_text(text)
     os.replace(tmp, path)
 
 
@@ -3029,10 +3035,482 @@ def export_bundle(names: Optional[List[str]] = None, strip_routes: bool = False,
             "stripped": {"routes": strip_routes, "hosts": strip_hosts}, "vpns": vpns}
 
 
-def import_bundle(data: Dict[str, Any], overwrite: bool = False) -> List[Tuple[str, str]]:
-    """returns [(name, what happened)]; links NM VPNs to local GUI profiles by name"""
-    if not isinstance(data, dict) or data.get("format") != EXPORT_FORMAT or not isinstance(data.get("vpns"), list):
-        raise ValueError("not a multi-vpn-manager export (format %r)" % (data.get("format") if isinstance(data, dict) else None))
+# ---------------------------------------------------------------- full backup: profile + credentials
+# `export --credentials` also captures the whole NetworkManager profile of each VPN with every secret, wherever it is
+# stored (profile file, desktop keyring, ...), plus the key/certificate files it points to. The bundle is always
+# encrypted unless --no-encrypt is given. `import` recreates the profile and puts keyring secrets back into the keyring.
+EXPORT_FORMAT_FULL = "multi-vpn-manager/2"
+EXPORT_FORMAT_ENC = "multi-vpn-manager/2+encrypted"
+BACKUP_MODULES = ("cryptography", "jeepney", "secretstorage")
+CERTS = DATA / "certs"
+MAX_EMBED_BYTES = 2 * 1024 * 1024
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 15, 8, 1
+NM_DEST = "org.freedesktop.NetworkManager"
+NM_SETTINGS_PATH = "/org/freedesktop/NetworkManager/Settings"
+NM_SETTINGS_IFACE = "org.freedesktop.NetworkManager.Settings"
+NM_CONN_IFACE = "org.freedesktop.NetworkManager.Settings.Connection"
+NM_KEYRING_SCHEMA = "org.freedesktop.NetworkManager.Connection"   # what nm-applet / gnome-shell / KDE store secrets under
+NM_TO_DISK = 1
+PASSPHRASE_ENV = "MVM_BACKUP_PASSPHRASE"
+SECRET_PROP_RE = re.compile(r"(pass|psk|key|pin$|cak|secret)", re.I)   # property names that carry a secret (not e.g. dhcp-hostname)
+
+
+class BackupError(Exception):
+    pass
+
+
+def backup_deps_missing() -> List[str]:
+    return [m for m in BACKUP_MODULES if not can_import(m)]
+
+
+def ensure_backup_deps(say: Callable[[str], None] = print, may_exec: bool = True) -> bool:
+    """the credentials backup needs cryptography + jeepney + secretstorage. They live in the private virtualenv; install
+    them there if missing and (CLI only) restart into it."""
+    if not backup_deps_missing():
+        return True
+    if os.environ.get("MVM_NO_VENV") == "1":
+        say("missing Python modules: %s (MVM_NO_VENV is set: install them yourself)" % ", ".join(backup_deps_missing()))
+        return False
+    vp = venv_python()
+    probe = [str(vp), "-c", "import " + ", ".join(BACKUP_MODULES)]
+    if not (vp.exists() and sh(probe)[0] == 0):
+        if not may_exec:
+            return False
+        say("installing %s into %s ..." % (", ".join(BACKUP_MODULES), VENV_DIR))
+        if not bootstrap(say) or sh(probe)[0] != 0:
+            return False
+    if in_venv():
+        return not backup_deps_missing()
+    if may_exec:
+        os.execve(str(vp), [str(vp), str(Path(__file__).resolve())] + sys.argv[1:], dict(os.environ, MVM_REEXEC="1"))
+    return False
+
+
+# --- D-Bus value <-> JSON. A typed value is (signature, value); the signature drives the conversion both ways.
+def _sig_end(sig: str, i: int) -> int:
+    c = sig[i]
+    if c == "a":
+        return _sig_end(sig, i + 1)
+    if c in "({":
+        depth, j = 0, i
+        while True:
+            depth += (sig[j] in "({") - (sig[j] in ")}")
+            j += 1
+            if depth == 0:
+                return j
+    return i + 1
+
+
+def _sig_split(sig: str) -> List[str]:
+    out, i = [], 0
+    while i < len(sig):
+        j = _sig_end(sig, i)
+        out.append(sig[i:j])
+        i = j
+    return out
+
+
+def dbus_to_json(sig: str, val: Any) -> Any:
+    if sig == "ay":
+        return {"$b64": base64.b64encode(bytes(val)).decode()}
+    if sig == "v":
+        s, v = val
+        return {"$v": s, "val": dbus_to_json(s, v)}
+    if sig[0] == "a":
+        el = sig[1:]
+        if el[0] == "{":
+            _k, vs = _sig_split(el[1:-1])
+            return {str(k): dbus_to_json(vs, x) for k, x in val.items()}
+        return [dbus_to_json(el, x) for x in val]
+    if sig[0] == "(":
+        return [dbus_to_json(s, x) for s, x in zip(_sig_split(sig[1:-1]), val)]
+    return val
+
+
+def json_to_dbus(sig: str, j: Any) -> Any:
+    if sig == "ay":
+        return base64.b64decode(j["$b64"])
+    if sig == "v":
+        return (j["$v"], json_to_dbus(j["$v"], j["val"]))
+    if sig[0] == "a":
+        el = sig[1:]
+        if el[0] == "{":
+            _k, vs = _sig_split(el[1:-1])
+            return {k: json_to_dbus(vs, x) for k, x in j.items()}
+        return [json_to_dbus(el, x) for x in j]
+    if sig[0] == "(":
+        return tuple(json_to_dbus(s, x) for s, x in zip(_sig_split(sig[1:-1]), j))
+    return j
+
+
+class NMBus:
+    """The few NetworkManager D-Bus calls the backup needs (system bus, as the logged-in user: the same access nmcli has)."""
+
+    def __init__(self) -> None:
+        try:
+            from jeepney.io.blocking import open_dbus_connection
+            self.con = open_dbus_connection(bus="SYSTEM")
+        except Exception as e:
+            raise BackupError("cannot reach the system D-Bus (%s)" % (str(e) or type(e).__name__))
+
+    def close(self) -> None:
+        try:
+            self.con.close()
+        except Exception:
+            pass
+
+    def call(self, path: str, iface: str, member: str, sig: str = "", body: tuple = (), timeout: float = 20) -> tuple:
+        from jeepney import DBusAddress, new_method_call
+        from jeepney.wrappers import DBusErrorResponse, unwrap_msg
+        msg = new_method_call(DBusAddress(path, bus_name=NM_DEST, interface=iface), member, sig, body)
+        try:
+            return tuple(unwrap_msg(self.con.send_and_get_reply(msg, timeout=timeout)))
+        except DBusErrorResponse as e:
+            raise BackupError("%s: %s" % (e.name.rsplit(".", 1)[-1], " ".join(str(x) for x in (e.data or ()))[:200]))
+        except (OSError, TimeoutError) as e:
+            raise BackupError("NetworkManager did not answer (%s)" % e)
+
+    def find(self, uuid: str) -> Optional[str]:
+        try:
+            return self.call(NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "GetConnectionByUuid", "s", (uuid,))[0]
+        except BackupError as e:
+            if "InvalidConnection" in str(e) or "NotFound" in str(e):
+                return None
+            raise
+
+    def ids(self) -> Dict[str, str]:
+        """connection id -> uuid, for every profile NetworkManager knows"""
+        res = {}
+        for path in self.call(NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "ListConnections")[0]:
+            try:
+                c = self.settings(path).get("connection", {})
+                res[str(c["id"][1])] = str(c["uuid"][1])
+            except (BackupError, KeyError):
+                pass
+        return res
+
+    def settings(self, path: str) -> Dict[str, Dict[str, Tuple[str, Any]]]:
+        return self.call(path, NM_CONN_IFACE, "GetSettings")[0]
+
+    def secrets(self, path: str, setting: str) -> Dict[str, Dict[str, Tuple[str, Any]]]:
+        return self.call(path, NM_CONN_IFACE, "GetSecrets", "s", (setting,))[0]
+
+    def add(self, settings: Dict[str, Any]) -> str:
+        return self.call(NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "AddConnection2", "a{sa{sv}}ua{sv}", (settings, NM_TO_DISK, {}))[0]
+
+    def update(self, path: str, settings: Dict[str, Any]) -> None:
+        self.call(path, NM_CONN_IFACE, "Update2", "a{sa{sv}}ua{sv}", (settings, NM_TO_DISK, {}))
+
+
+class Keyring:
+    """The desktop keyring (Freedesktop Secret Service: GNOME Keyring, KWallet, KeePassXC ...), with the attributes
+    NetworkManager's own secret agents use, so a restored secret is found by the agent exactly like the original."""
+
+    def __init__(self, unlock: bool = True) -> None:
+        import secretstorage
+        self.ss = secretstorage
+        self.unlock = unlock
+        try:
+            self.bus = secretstorage.dbus_init()
+        except Exception as e:   # no session bus / no secret service
+            raise BackupError("desktop keyring not reachable (%s)" % (str(e) or type(e).__name__))
+
+    @staticmethod
+    def attrs(uuid: str, setting: str, key: str) -> Dict[str, str]:
+        return {"connection-uuid": uuid, "setting-name": setting, "setting-key": key}
+
+    def lookup(self, uuid: str, setting: str, key: str) -> Optional[str]:
+        try:
+            for it in self.ss.search_items(self.bus, self.attrs(uuid, setting, key)):
+                if it.is_locked() and (not self.unlock or it.unlock()):   # unlock() returns True when the prompt was dismissed
+                    continue
+                return it.get_secret().decode("utf-8", "replace")
+        except Exception as e:
+            raise BackupError("keyring lookup failed (%s)" % (str(e) or type(e).__name__))
+        return None
+
+    def store(self, uuid: str, conn_id: str, setting: str, key: str, value: str) -> None:
+        try:
+            coll = self.ss.get_default_collection(self.bus)
+            if coll.is_locked() and (not self.unlock or coll.unlock()):
+                raise BackupError("keyring is locked")
+            attrs = dict(self.attrs(uuid, setting, key), **{"xdg:schema": NM_KEYRING_SCHEMA})
+            coll.create_item("Network secret for %s/%s/%s" % (conn_id, setting, key), attrs, value.encode("utf-8"),
+                             replace=True, content_type="text/plain")
+        except BackupError:
+            raise
+        except Exception as e:
+            raise BackupError("storing into the keyring failed (%s)" % (str(e) or type(e).__name__))
+
+
+def _secret_flags(settings: Dict[str, Dict[str, Tuple[str, Any]]]) -> List[Tuple[str, str, int]]:
+    """(setting, key, flags) of every secret NetworkManager tracks. flags: 0 saved in the profile, 1 desktop keyring
+    (agent-owned), 2 always ask (not stored), 4 not required."""
+    out = []
+    for sname, props in settings.items():
+        for k, (_s, v) in props.items():
+            if sname == "vpn" and k == "data":
+                out += [(sname, a[:-6], int(b)) for a, b in v.items() if a.endswith("-flags") and str(b).isdigit()]
+            elif k.endswith("-flags") and isinstance(v, int) and not isinstance(v, bool) and SECRET_PROP_RE.search(k[:-6]):
+                out.append((sname, k[:-6], v))
+    return out
+
+
+def _file_refs(settings: Dict[str, Dict[str, Tuple[str, Any]]]) -> List[str]:
+    """absolute paths of key / certificate files a profile points to (OpenVPN, L2TP, 802.1x ...)"""
+    paths: List[str] = []
+    for sname, props in settings.items():
+        for k, (sig, v) in props.items():
+            if sname == "vpn" and k == "data":
+                paths += [x for x in v.values() if isinstance(x, str) and x.startswith("/") and "\n" not in x]
+            elif sig == "ay" and bytes(v).startswith(b"file://"):
+                paths.append(bytes(v)[7:].rstrip(b"\0").decode("utf-8", "replace"))
+    return list(dict.fromkeys(paths))
+
+
+def capture_profile(uuid: str, nm: NMBus, kr: Optional[Callable[[], Keyring]] = None) -> Dict[str, Any]:
+    """whole NetworkManager profile + every secret + referenced files. Returns {settings, keyring, files, notes}; secrets
+    are never written to a log or printed, `notes` only says which ones could not be obtained."""
+    path = nm.find(uuid)
+    if not path:
+        raise BackupError("profile %s not found in NetworkManager" % uuid)
+    settings = nm.settings(path)
+    notes: List[str] = []
+    for sname in list(settings):
+        try:
+            got = nm.secrets(path, sname)
+        except BackupError:
+            continue     # this setting has no secrets
+        for s2, props in got.items():
+            tgt = settings.setdefault(s2, {})
+            for k, var in props.items():
+                if s2 == "wireguard" and k == "peers":       # preshared keys: merge into the peers by public key
+                    peers = tgt.get("peers", ("aa{sv}", []))[1]
+                    for sp in var[1]:
+                        for p in peers:
+                            if p.get("public-key", (0, 0))[1] == sp.get("public-key", (1, 1))[1]:
+                                p.update(sp)
+                    tgt["peers"] = ("aa{sv}", peers)
+                else:
+                    tgt[k] = var
+    keyring: List[Dict[str, str]] = []
+    krc: Optional[Keyring] = None
+    for sname, key, flags in _secret_flags(settings):
+        if flags & 2:
+            notes.append("%s.%s is 'always ask': it is not stored anywhere, so it cannot be backed up" % (sname, key))
+        if not flags & 1:
+            continue
+        value: Any = None
+        props = settings.get(sname, {})
+        if sname == "vpn":
+            value = props.get("secrets", ("a{ss}", {}))[1].pop(key, None)
+        elif key in props:
+            value = props.pop(key)[1]
+            if isinstance(value, (bytes, list)):
+                value = bytes(value).decode("utf-8", "replace")
+        if not value and kr is not None:      # NetworkManager's agent did not hand it over: ask the keyring directly
+            try:
+                krc = krc or kr()
+                value = krc.lookup(uuid, sname, key)
+            except BackupError as e:
+                notes.append("%s.%s: %s" % (sname, key, e))
+        if value:
+            keyring.append({"setting": sname, "key": key, "value": str(value)})
+        else:
+            notes.append("%s.%s is kept in the keyring but could not be read (locked, access denied or not stored)" % (sname, key))
+    files: Dict[str, Dict[str, Any]] = {}
+    for fp in _file_refs(settings):
+        try:
+            if not os.path.isfile(fp):
+                continue
+            st = os.stat(fp)
+            if st.st_size > MAX_EMBED_BYTES:
+                notes.append("file %s is larger than %s: not embedded" % (fp, human_bytes(MAX_EMBED_BYTES)))
+                continue
+            files[fp] = {"mode": st.st_mode & 0o777, "b64": base64.b64encode(Path(fp).read_bytes()).decode()}
+        except OSError as e:
+            notes.append("file %s could not be read (%s): not embedded" % (fp, e.strerror or e))
+    settings.get("connection", {}).pop("timestamp", None)
+    return {"settings": {s: {k: dbus_to_json("v", v) for k, v in p.items()} for s, p in settings.items()},
+            "keyring": keyring, "files": files, "notes": notes}
+
+
+def restore_profile(prof: Dict[str, Any], overwrite: bool = False, dry_run: bool = False, nm: Optional[NMBus] = None,
+                    kr: Optional[Callable[[], Keyring]] = None, certs_dir: Optional[Path] = None) -> Tuple[Optional[str], str]:
+    """recreate a captured profile. Returns (uuid or None, what happened). Never prints or logs a secret."""
+    try:
+        settings: Dict[str, Dict[str, Any]] = {s: {k: json_to_dbus("v", v) for k, v in p.items()} for s, p in prof["settings"].items()}
+        uuid, cid = str(settings["connection"]["uuid"][1]), str(settings["connection"]["id"][1])
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as e:
+        return None, "invalid profile data (%s)" % e
+    nm = nm or NMBus()
+    path = nm.find(uuid)
+    if not path:
+        clash = nm.ids().get(cid)
+        if clash and clash != uuid:
+            return None, "a different profile named '%s' already exists: rename or remove it first" % cid
+    elif not overwrite:
+        return uuid, "profile '%s' already exists, left as is (use overwrite to replace it)" % cid
+    nfiles, nkeys = len(prof.get("files", {})), len(prof.get("keyring", []))
+    if dry_run:
+        return uuid, "would %s profile '%s' (%d settings, %d file(s), %d keyring secret(s))" % (
+            "update" if path else "create", cid, len(settings), nfiles, nkeys)
+    # files first: the profile has to point at them
+    remap: Dict[str, str] = {}
+    base = (certs_dir or CERTS) / slug(cid)
+    for orig, f in prof.get("files", {}).items():
+        dest = base / ("%s-%s" % (hashlib.sha256(orig.encode()).hexdigest()[:8], slug(os.path.basename(orig))))
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(dest.parent, 0o700)
+            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(base64.b64decode(f["b64"]))
+            os.chmod(dest, (int(f.get("mode", 0o600)) & 0o700) | 0o400)
+        except (OSError, KeyError, ValueError) as e:
+            return None, "could not write %s (%s)" % (os.path.basename(orig), e)
+        remap[orig] = str(dest)
+    for sname, props in settings.items():
+        for k, (sig, v) in list(props.items()):
+            if sname == "vpn" and k == "data":
+                props[k] = (sig, {a: remap.get(b, b) for a, b in v.items()})
+            elif sig == "ay" and bytes(v).startswith(b"file://"):
+                old = bytes(v)[7:].rstrip(b"\0").decode("utf-8", "replace")
+                if old in remap:
+                    props[k] = (sig, b"file://" + remap[old].encode() + b"\0")
+    conn = settings["connection"]
+    if "permissions" in conn:      # the user names in the backup may not exist here: make it ours
+        conn["permissions"] = ("as", ["user:%s:" % getpass.getuser()])
+    conn.pop("timestamp", None)
+    try:
+        if path:
+            nm.update(path, settings)
+        else:
+            nm.add(settings)
+    except BackupError as e:
+        return None, "NetworkManager refused the profile: %s" % e
+    done = "%s profile '%s'" % ("updated" if path else "created", cid)
+    if not nkeys:
+        return uuid, done
+    try:
+        k = (kr or Keyring)()
+    except BackupError as e:
+        return uuid, "%s; but %d secret(s) could not go back to the keyring: %s" % (done, nkeys, e)
+    problems = []
+    for item in prof["keyring"]:
+        try:
+            k.store(uuid, cid, item["setting"], item["key"], item["value"])
+        except BackupError as e:
+            problems.append("%s.%s: %s" % (item["setting"], item["key"], e))
+    if problems:
+        return uuid, "%s; keyring: %s" % (done, "; ".join(problems))
+    return uuid, "%s; %d secret(s) restored to the keyring" % (done, nkeys)
+
+
+# --- encryption: scrypt + AES-256-GCM, the header is authenticated too
+def _kdf(passphrase: str, salt: bytes, n: int, r: int, p: int) -> bytes:
+    return hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=n, r=r, p=p, maxmem=256 * 1024 * 1024, dklen=32)
+
+
+def _aad(env: Dict[str, Any]) -> bytes:
+    return json.dumps({k: env[k] for k in ("format", "exported", "version", "count", "kdf", "cipher", "nonce")}, sort_keys=True).encode()
+
+
+def encrypt_bundle(inner: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if len(passphrase) < 8:
+        raise BackupError("the passphrase must be at least 8 characters")
+    salt, nonce = os.urandom(16), os.urandom(12)
+    env: Dict[str, Any] = {"format": EXPORT_FORMAT_ENC, "exported": inner.get("exported"), "version": inner.get("version"),
+                           "count": len(inner.get("vpns", [])), "cipher": "aes-256-gcm", "nonce": base64.b64encode(nonce).decode(),
+                           "kdf": {"name": "scrypt", "n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P, "salt": base64.b64encode(salt).decode()}}
+    key = _kdf(passphrase, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)
+    env["data"] = base64.b64encode(AESGCM(key).encrypt(nonce, json.dumps(inner).encode(), _aad(env))).decode()
+    return env
+
+
+def decrypt_bundle(env: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        kdf = env["kdf"]
+        n, r, p = int(kdf["n"]), int(kdf["r"]), int(kdf["p"])
+        if kdf.get("name") != "scrypt" or env.get("cipher") != "aes-256-gcm" or n < 2 ** 14 or n > 2 ** 20 or n & (n - 1) \
+                or not 1 <= r <= 16 or not 1 <= p <= 4:
+            raise ValueError("unsupported encryption parameters")
+        key = _kdf(passphrase, base64.b64decode(kdf["salt"]), n, r, p)
+        plain = AESGCM(key).decrypt(base64.b64decode(env["nonce"]), base64.b64decode(env["data"]), _aad(env))
+    except InvalidTag:
+        raise BackupError("wrong passphrase, or the file was modified")
+    except (KeyError, ValueError, TypeError) as e:
+        raise BackupError("damaged backup file (%s)" % e)
+    return json.loads(plain)
+
+
+def export_full_bundle(names: Optional[List[str]] = None, strip_routes: bool = False, strip_hosts: bool = False,
+                       nm: Optional[NMBus] = None, kr: Optional[Callable[[], Keyring]] = None) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+    """export_bundle() + the NetworkManager profile and credentials of every VPN that has one.
+    Returns (bundle, [(vpn, note)]); notes list what could not be captured (never a value)."""
+    data = export_bundle(names, strip_routes, strip_hosts)
+    data["format"], data["credentials"] = EXPORT_FORMAT_FULL, True
+    cfgs = {c["name"]: c for c in load_configs()}
+    profs = {p.name: p for p in nm_profiles(details=False)}
+    nm = nm or NMBus()
+    report: List[Tuple[str, str]] = []
+    for e in data["vpns"]:
+        if e.get("kind") == "sshuttle":
+            report.append((e["name"], "sshuttle: config only (ssh keys / agent stay on this machine)"))
+            continue
+        c = cfgs.get(e["name"], {})
+        known = {p.uuid for p in profs.values()}
+        # the saved uuid can be stale (profile re-imported in the GUI): fall back to the profile name
+        uuid = c.get("nm_uuid") if c.get("nm_uuid") in known else (profs[c["nm_name"]].uuid if c.get("nm_name") in profs else "")
+        if not uuid:
+            report.append((e["name"], "no GUI profile linked: config only"))
+            continue
+        try:
+            e["profile"] = capture_profile(uuid, nm, kr)
+        except BackupError as ex:
+            report.append((e["name"], "profile NOT captured: %s" % ex))
+            continue
+        pr = e["profile"]
+        report.append((e["name"], "profile captured: %d setting(s), %d file(s), %d keyring secret(s)%s" % (
+            len(pr["settings"]), len(pr["files"]), len(pr["keyring"]), "".join("; " + n for n in pr["notes"]))))
+    return data, report
+
+
+def get_passphrase(confirm: bool = False, prompt: str = "Backup passphrase: ") -> str:
+    env = os.environ.get(PASSPHRASE_ENV)
+    if env:
+        return env
+    pw = getpass.getpass(prompt)
+    if confirm and getpass.getpass("Repeat the passphrase: ") != pw:
+        raise BackupError("the passphrases do not match")
+    return pw
+
+
+def read_bundle(path: Path, passphrase: Optional[Callable[[], str]] = None) -> Dict[str, Any]:
+    """read an export file (plain or encrypted) and return the bundle"""
+    try:
+        data = json.loads(Path(path).expanduser().read_text())
+    except (OSError, ValueError) as e:
+        raise BackupError(str(e))
+    if isinstance(data, dict) and data.get("format") == EXPORT_FORMAT_ENC:
+        if backup_deps_missing():
+            raise BackupError("encrypted backup: needs the Python modules %s" % ", ".join(backup_deps_missing()))
+        if passphrase is None:
+            raise BackupError("encrypted backup: a passphrase is needed")
+        data = decrypt_bundle(data, passphrase())
+    return data
+
+
+def import_bundle(data: Dict[str, Any], overwrite: bool = False, dry_run: bool = False,
+                  nm: Optional[NMBus] = None, kr: Optional[Callable[[], Keyring]] = None) -> List[Tuple[str, str]]:
+    """returns [(name, what happened)]. A full backup (with credentials) also recreates the NetworkManager profiles;
+    otherwise NM VPNs are linked to local GUI profiles by name."""
+    fmt = data.get("format") if isinstance(data, dict) else None
+    if fmt not in (EXPORT_FORMAT, EXPORT_FORMAT_FULL) or not isinstance(data.get("vpns"), list):
+        raise ValueError("not a multi-vpn-manager export (format %r)" % fmt)
     profs = {p.name: p for p in nm_profiles(details=False)}
     existing = {c["name"] for c in load_configs()}
     res = []
@@ -3048,19 +3526,41 @@ def import_bundle(data: Dict[str, Any], overwrite: bool = False) -> List[Tuple[s
         c.update({k: v for k, v in e.items() if k in c and k not in ("nm_uuid", "autostart")})
         c["name"] = name
         note = ""
-        if c["kind"] != "sshuttle":
+        errs = [i.msg for i in validate_config(c) if i.level == "error" and i.where != "nm"]
+        if errs:
+            res.append((name, "skipped: " + errs[0]))
+            continue
+        if c["kind"] != "sshuttle" and isinstance(e.get("profile"), dict):
+            if backup_deps_missing():
+                res.append((name, "skipped: the credentials restore needs the Python modules %s" % ", ".join(backup_deps_missing())))
+                continue
+            try:
+                nm = nm or NMBus()
+                uuid, what = restore_profile(e["profile"], overwrite, dry_run, nm, kr)
+            except BackupError as ex:
+                uuid, what = None, str(ex)
+            if not uuid:
+                res.append((name, "skipped: " + what))
+                continue
+            note = what
+            if not dry_run:
+                c["nm_uuid"] = uuid
+                try:
+                    c["nm_name"] = str(e["profile"]["settings"]["connection"]["id"]["val"])
+                except (KeyError, TypeError):
+                    pass
+        elif c["kind"] != "sshuttle":
             p = profs.get(c.get("nm_name", ""))
             if p:
                 c["nm_uuid"] = p.uuid
                 note = "linked to GUI profile '%s'" % p.name
             else:
                 note = "GUI profile '%s' not on this machine — import the VPN in NetworkManager, then it links by name" % c.get("nm_name")
-        errs = [i.msg for i in validate_config(c) if i.level == "error" and i.where != "nm"]
-        if errs:
-            res.append((name, "skipped: " + errs[0]))
+        if dry_run:
+            res.append((name, "would %s%s" % ("replace" if name in existing else "import", "; " + note if note else "")))
             continue
         save_config(c)
-        event(name, "config", "imported from bundle")
+        event(name, "config", "imported from bundle" + (" (with credentials)" if isinstance(e.get("profile"), dict) else ""))
         res.append((name, ("replaced" if name in existing else "imported") + ("; " + note if note else "")))
     return res
 
@@ -4075,19 +4575,49 @@ def cli_probes(args) -> int:
 
 
 def cli_export(args) -> int:
-    data = export_bundle(args.names or None, args.strip_routes, args.strip_hosts)
-    out = Path(args.output).expanduser() if args.output else Path("mvm-export-%s.json" % dt.date.today().isoformat())
-    atomic_write(out, json.dumps(data, indent=2) + "\n")
-    print("exported %d VPN config(s) to %s (no secrets%s)" % (len(data["vpns"]), out,
-          ", routes stripped" if args.strip_routes else "") + (", hosts stripped" if args.strip_hosts else ""))
+    creds = bool(getattr(args, "credentials", False))
+    plain = bool(getattr(args, "no_encrypt", False))
+    if plain and not creds:
+        print("✖ --no-encrypt only makes sense together with --credentials")
+        return 2
+    default = "mvm-backup-%s.json" if creds else "mvm-export-%s.json"
+    out = Path(args.output).expanduser() if args.output else Path(default % dt.date.today().isoformat())
+    if not creds:
+        data = export_bundle(args.names or None, args.strip_routes, args.strip_hosts)
+        atomic_write(out, json.dumps(data, indent=2) + "\n")
+        print("exported %d VPN config(s) to %s (no secrets%s)" % (len(data["vpns"]), out,
+              ", routes stripped" if args.strip_routes else "") + (", hosts stripped" if args.strip_hosts else ""))
+        return 0
+    if not ensure_backup_deps(print):
+        print("✖ missing Python modules: %s" % ", ".join(backup_deps_missing()))
+        return 1
+    try:
+        pw = "" if plain else get_passphrase(confirm=True, prompt="Passphrase for the backup (>= 8 characters): ")
+        if not plain and len(pw) < 8:
+            print("✖ the passphrase must be at least 8 characters")
+            return 1
+        data, report = export_full_bundle(args.names or None, args.strip_routes, args.strip_hosts, kr=Keyring)
+        for n, what in report:
+            print("%s %-20s %s" % ("·" if what.startswith(("sshuttle", "no GUI")) else ("✖" if "NOT" in what else "✔"), n, what))
+        out_data = data if plain else encrypt_bundle(data, pw)
+        atomic_write(out, json.dumps(out_data, indent=2) + "\n", mode=0o600)
+    except (BackupError, OSError) as e:
+        print("✖ %s" % e)
+        return 1
+    print("exported %d VPN(s) with credentials to %s (%s, mode 600)" % (len(data["vpns"]), out,
+          "NOT ENCRYPTED: keep it safe" if plain else "encrypted with your passphrase"))
     return 0
 
 
 def cli_import(args) -> int:
     try:
-        data = json.loads(Path(args.file).expanduser().read_text())
-        res = import_bundle(data, args.overwrite)
-    except (OSError, ValueError) as e:
+        peek = json.loads(Path(args.file).expanduser().read_text())
+        if isinstance(peek, dict) and peek.get("format") in (EXPORT_FORMAT_ENC, EXPORT_FORMAT_FULL) and not ensure_backup_deps(print):
+            print("✖ missing Python modules: %s" % ", ".join(backup_deps_missing()))
+            return 1
+        data = read_bundle(Path(args.file), lambda: get_passphrase(prompt="Backup passphrase: "))
+        res = import_bundle(data, args.overwrite, getattr(args, "dry_run", False), kr=Keyring)
+    except (OSError, ValueError, BackupError) as e:
         print("✖ %s" % e)
         return 1
     for name, what in res:
@@ -4402,7 +4932,7 @@ def make_app():
             from textual.widgets import SelectionList
             with Vertical(classes="modal"):
                 yield Static(gradient("Export VPN configs", bold=True))
-                yield Static(Text("A JSON bundle of the configs below. Secrets are never included (they stay in NetworkManager);\n"
+                yield Static(Text("A JSON bundle of the configs below. Without '+ credentials' no secrets are included and\n"
                                   "machine-specific bits (profile UUIDs, autostart) are dropped.", style=C_MUTED), classes="modal-body")
                 yield SelectionList(*[(n, n, True) for n in self.names], id="sel")
                 yield Label("Save to")
@@ -4412,6 +4942,11 @@ def make_app():
                     yield Switch(value=False, id="sr")
                     yield Label("strip ssh hosts / hostnames", classes="inline")
                     yield Switch(value=False, id="sh")
+                with Horizontal(classes="row"):
+                    yield Label("+ credentials (whole profile, keys, every secret; encrypted)", classes="inline")
+                    yield Switch(value=False, id="cr")
+                yield Input(placeholder="passphrase (at least 8 characters)", password=True, id="pw1")
+                yield Input(placeholder="repeat the passphrase", password=True, id="pw2")
                 with Horizontal(classes="buttons"):
                     yield Button("Export", variant="success", id="ok")
                     yield Button("Cancel", id="cancel")
@@ -4423,8 +4958,14 @@ def make_app():
             if not sel:
                 self.app.notify("select at least one VPN", severity="warning")
                 return
+            creds = self.query_one("#cr", Switch).value
+            pw = self.query_one("#pw1", Input).value
+            if creds and (len(pw) < 8 or pw != self.query_one("#pw2", Input).value):
+                self.app.notify("credentials need a passphrase of 8+ characters, typed twice the same", severity="warning")
+                return
             self.dismiss({"names": sel, "path": self.query_one("#path", Input).value.strip(),
-                          "strip_routes": self.query_one("#sr", Switch).value, "strip_hosts": self.query_one("#sh", Switch).value})
+                          "strip_routes": self.query_one("#sr", Switch).value, "strip_hosts": self.query_one("#sh", Switch).value,
+                          "credentials": creds, "passphrase": pw})
 
         @on(Button.Pressed, "#cancel")
         def _c(self) -> None:
@@ -4439,8 +4980,9 @@ def make_app():
                 yield Static(gradient("Import VPN configs", bold=True))
                 yield Label("Bundle file (made by Export / `mvm export`)")
                 yield Input(value=str(Path.home() / ("mvm-export-%s.json" % dt.date.today().isoformat())), id="path")
+                yield Input(placeholder="passphrase (only for an encrypted backup)", password=True, id="pw")
                 with Horizontal(classes="row"):
-                    yield Label("overwrite configs with the same name", classes="inline")
+                    yield Label("overwrite configs / profiles with the same name", classes="inline")
                     yield Switch(value=False, id="ow")
                 yield Static("", id="preview", classes="modal-body")
                 with Horizontal(classes="buttons"):
@@ -4451,27 +4993,31 @@ def make_app():
             self.preview()
 
         @on(Input.Changed, "#path")
+        @on(Input.Changed, "#pw")
         def preview(self) -> None:
             pv = self.query_one("#preview", Static)
             try:
-                d = json.loads(Path(self.query_one("#path", Input).value.strip()).expanduser().read_text())
-                if d.get("format") != EXPORT_FORMAT:
+                pw = self.query_one("#pw", Input).value
+                d = read_bundle(Path(self.query_one("#path", Input).value.strip()), (lambda: pw) if pw else None)
+                if d.get("format") not in (EXPORT_FORMAT, EXPORT_FORMAT_FULL):
                     raise ValueError("not a multi-vpn-manager export")
                 have = {c["name"] for c in load_configs()}
-                t = Text("%d VPN(s), exported %s\n" % (len(d.get("vpns", [])), d.get("exported", "?")), style=C_CYAN)
+                t = Text("%d VPN(s), exported %s%s\n" % (len(d.get("vpns", [])), d.get("exported", "?"),
+                                                         ", with credentials" if d.get("credentials") else ""), style=C_CYAN)
                 for e in d.get("vpns", [])[:12]:
                     n = slug(str(e.get("name", "?")))
                     t.append("  %s %-20s %s%s\n" % ("●" if n in have else "+", n, KIND_LABEL.get(e.get("kind"), e.get("kind")),
                                                     "  (exists)" if n in have else ""), style=C_YELLOW if n in have else C_TEXT)
                 pv.update(t)
                 self.query_one("#ok", Button).disabled = False
-            except (OSError, ValueError, AttributeError) as e:
+            except (OSError, ValueError, AttributeError, BackupError) as e:
                 pv.update(Text(str(e), style=C_RED))
                 self.query_one("#ok", Button).disabled = True
 
         @on(Button.Pressed, "#ok")
         def _ok(self) -> None:
-            self.dismiss({"path": self.query_one("#path", Input).value.strip(), "overwrite": self.query_one("#ow", Switch).value})
+            self.dismiss({"path": self.query_one("#path", Input).value.strip(), "overwrite": self.query_one("#ow", Switch).value,
+                          "passphrase": self.query_one("#pw", Input).value})
 
         @on(Button.Pressed, "#cancel")
         def _c(self) -> None:
@@ -5503,6 +6049,14 @@ def make_app():
             def done(v: Optional[Dict[str, Any]]) -> None:
                 if not v:
                     return
+                if v["credentials"]:
+                    if backup_deps_missing():
+                        self.notify("credentials need %s: run `mvm export --credentials` once in a terminal to install them"
+                                    % ", ".join(backup_deps_missing()), severity="error", timeout=10)
+                        return
+                    self.notify("reading the profiles and the keyring ...")
+                    self.export_full(v)
+                    return
                 data = export_bundle(v["names"], v["strip_routes"], v["strip_hosts"])
                 try:
                     out = Path(v["path"]).expanduser()
@@ -5512,13 +6066,34 @@ def make_app():
                     self.notify("✖ %s" % e, severity="error")
             self.push_screen(ExportForm(names), done)
 
+        @work(thread=True, group="backup")
+        def export_full(self, v: Dict[str, Any]) -> None:
+            try:
+                data, report = export_full_bundle(v["names"], v["strip_routes"], v["strip_hosts"], kr=Keyring)
+                out = Path(v["path"]).expanduser()
+                atomic_write(out, json.dumps(encrypt_bundle(data, v["passphrase"]), indent=2) + "\n", mode=0o600)
+            except (BackupError, OSError) as e:
+                self.call_from_thread(self.notify, "✖ %s" % e, severity="error", timeout=10)
+                return
+            body = Text()
+            for n, what in report:
+                bad = "NOT" in what or "could not" in what
+                body.append("%s %-20s %s\n" % ("✖" if bad else "✔", n, what), style=C_YELLOW if bad else C_GREEN)
+            body.append("\nencrypted backup written to %s (mode 600)" % out, style=C_CYAN)
+            self.call_from_thread(self.push_screen, Confirm("Backup with credentials", body, yes="OK"))
+
         def import_dialog(self) -> None:
             def done(v: Optional[Dict[str, Any]]) -> None:
                 if not v:
                     return
                 try:
-                    res = import_bundle(json.loads(Path(v["path"]).expanduser().read_text()), v["overwrite"])
-                except (OSError, ValueError) as e:
+                    pw = v["passphrase"]
+                    data = read_bundle(Path(v["path"]), (lambda: pw) if pw else None)
+                    if data.get("credentials") and backup_deps_missing():
+                        raise BackupError("credentials need %s: run `mvm import FILE` once in a terminal to install them"
+                                          % ", ".join(backup_deps_missing()))
+                    res = import_bundle(data, v["overwrite"], kr=Keyring)
+                except (OSError, ValueError, BackupError) as e:
                     self.notify("✖ %s" % e, severity="error")
                     return
                 body = Text()
@@ -5585,14 +6160,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     pr.add_argument("name")
     pr.add_argument("action", nargs="?", choices=["list", "add", "rm", "run"])
     pr.add_argument("items", nargs="*", help="host:port · http(s)://url · ping:host")
-    ex = sub.add_parser("export", help="export VPN configs (never secrets) to a JSON bundle")
+    ex = sub.add_parser("export", help="export VPN configs to a JSON bundle (secrets only with --credentials)")
     ex.add_argument("names", nargs="*", help="only these VPNs (default: all)")
     ex.add_argument("-o", "--output")
     ex.add_argument("--strip-routes", action="store_true", help="leave out routes and probes")
     ex.add_argument("--strip-hosts", action="store_true", help="leave out ssh remotes, hostnames and probes")
+    ex.add_argument("--credentials", action="store_true",
+                    help="full backup: also the whole NetworkManager profile, key/cert files and every secret (keyring included), encrypted with a passphrase")
+    ex.add_argument("--no-encrypt", action="store_true", help="with --credentials: write the secrets in PLAIN TEXT (not recommended)")
     im = sub.add_parser("import", help="import a bundle made by export")
     im.add_argument("file")
-    im.add_argument("--overwrite", action="store_true", help="replace configs with the same name")
+    im.add_argument("--overwrite", action="store_true", help="replace configs (and, for a full backup, NetworkManager profiles) with the same name")
+    im.add_argument("--dry-run", action="store_true", help="show what would happen, change nothing")
     fp = sub.add_parser("fullprobe", help="test every route, hostname and wildcard-discovered domain of a VPN (tunnel path + reachability)")
     fp.add_argument("name")
     dp = sub.add_parser("dnsproxy", help=argparse.SUPPRESS)   # internal: started by `up` for wildcard domains
