@@ -69,7 +69,10 @@ CONFIGS = DATA / "configs"
 LOGS = DATA / "logs"
 STATE = DATA / "state"
 BACKUPS = DATA / "backups"
-REQ_PACKAGES = ["textual>=0.86", "rich>=13.7", "cryptography>=42", "jeepney>=0.8", "secretstorage>=3.3"]
+REQ_PACKAGES = ["textual>=0.86", "rich>=13.7"]
+# credentials backup (export --credentials): the .deb depends on the apt packages python3-cryptography, python3-jeepney and
+# python3-secretstorage, so a system install never runs pip for them. pip is only the fallback for a git checkout.
+BACKUP_PIP = ["cryptography>=41", "jeepney>=0.8", "secretstorage>=3.3"]
 SUDOERS_FILE = "/etc/sudoers.d/multi-vpn-manager"
 RULE_PRIO = 30          # our `to IP lookup main` policy rules sit before foreign VPN rules
 LOG_MAX = 1_000_000
@@ -127,13 +130,14 @@ def reexec_into_venv_if_needed() -> None:
         os.execve(str(vp), [str(vp), str(Path(__file__).resolve())] + sys.argv[1:], dict(os.environ, MVM_REEXEC="1"))
 
 
-def bootstrap(say: Callable[[str], None] = print) -> bool:
+def bootstrap(say: Callable[[str], None] = print, packages: Optional[List[str]] = None) -> bool:
+    packages = packages or REQ_PACKAGES
     try:
         if not venv_python().exists():
             say("creating virtualenv in %s ..." % VENV_DIR)
             subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
-        say("installing %s ..." % ", ".join(REQ_PACKAGES))
-        subprocess.check_call([str(venv_python()), "-m", "pip", "install", "--quiet", "--upgrade"] + REQ_PACKAGES)
+        say("installing %s ..." % ", ".join(packages))
+        subprocess.check_call([str(venv_python()), "-m", "pip", "install", "--quiet", "--upgrade"] + packages)
         say("done.")
         return True
     except (subprocess.CalledProcessError, OSError) as e:
@@ -3059,7 +3063,28 @@ class BackupError(Exception):
     pass
 
 
+SYSTEM_PY_DIRS = ("/usr/lib/python3/dist-packages", "/usr/lib/python%d.%d/dist-packages" % sys.version_info[:2])
+APT_BACKUP_PACKAGES = "python3-cryptography python3-jeepney python3-secretstorage"
+
+
+def system_install() -> bool:
+    return str(BASE).startswith("/usr/")
+
+
+def use_system_modules() -> None:
+    """mvm's virtualenv does not see apt's python3-* packages. For the modules the .deb depends on, fall back to the
+    system directory (appended last, so the venv's own packages always win)."""
+    if all(can_import(m) for m in BACKUP_MODULES):
+        return
+    import importlib
+    for d in SYSTEM_PY_DIRS:
+        if os.path.isdir(d) and d not in sys.path:
+            sys.path.append(d)
+    importlib.invalidate_caches()
+
+
 def backup_deps_missing() -> List[str]:
+    use_system_modules()
     return [m for m in BACKUP_MODULES if not can_import(m)]
 
 
@@ -3068,6 +3093,10 @@ def ensure_backup_deps(say: Callable[[str], None] = print, may_exec: bool = True
     them there if missing and (CLI only) restart into it."""
     if not backup_deps_missing():
         return True
+    if system_install():      # the .deb depends on them: never pip-install anything for a system install
+        say("missing Python modules: %s. They come with the package, install them with:  sudo apt install %s"
+            % (", ".join(backup_deps_missing()), APT_BACKUP_PACKAGES))
+        return False
     if os.environ.get("MVM_NO_VENV") == "1":
         say("missing Python modules: %s (MVM_NO_VENV is set: install them yourself)" % ", ".join(backup_deps_missing()))
         return False
@@ -3077,7 +3106,7 @@ def ensure_backup_deps(say: Callable[[str], None] = print, may_exec: bool = True
         if not may_exec:
             return False
         say("installing %s into %s ..." % (", ".join(BACKUP_MODULES), VENV_DIR))
-        if not bootstrap(say) or sh(probe)[0] != 0:
+        if not bootstrap(say, REQ_PACKAGES + BACKUP_PIP) or sh(probe)[0] != 0:
             return False
     if in_venv():
         return not backup_deps_missing()
@@ -3092,7 +3121,9 @@ def install_backup_deps(say: Callable[[str], None] = print) -> Tuple[bool, str]:
     import importlib
     if not backup_deps_missing():
         return True, ""
-    if not bootstrap(say):
+    if system_install():
+        return False, "missing %s: sudo apt install %s" % (", ".join(backup_deps_missing()), APT_BACKUP_PACKAGES)
+    if not bootstrap(say, REQ_PACKAGES + BACKUP_PIP):
         return False, "could not install %s (needs network access)" % ", ".join(backup_deps_missing())
     importlib.invalidate_caches()
     if backup_deps_missing():
@@ -3161,6 +3192,7 @@ class NMBus:
     """The few NetworkManager D-Bus calls the backup needs (system bus, as the logged-in user: the same access nmcli has)."""
 
     def __init__(self) -> None:
+        use_system_modules()
         try:
             from jeepney.io.blocking import open_dbus_connection
             self.con = open_dbus_connection(bus="SYSTEM")
@@ -3221,6 +3253,7 @@ class Keyring:
     NetworkManager's own secret agents use, so a restored secret is found by the agent exactly like the original."""
 
     def __init__(self, unlock: bool = True) -> None:
+        use_system_modules()
         import secretstorage
         self.ss = secretstorage
         self.unlock = unlock
@@ -3431,6 +3464,7 @@ def _aad(env: Dict[str, Any]) -> bytes:
 
 
 def encrypt_bundle(inner: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
+    use_system_modules()
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     if len(passphrase) < 8:
         raise BackupError("the passphrase must be at least 8 characters")
@@ -3444,6 +3478,7 @@ def encrypt_bundle(inner: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
 
 
 def decrypt_bundle(env: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
+    use_system_modules()
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     try:

@@ -106,7 +106,7 @@ Version: $VERSION
 Architecture: all
 Maintainer: Amir Aghighi <a.aghighi@paystar.team>
 Installed-Size: $INSTALLED_KB
-Depends: python3 (>= 3.10), network-manager, python3-venv
+Depends: python3 (>= 3.10), network-manager, python3-venv, python3-cryptography, python3-jeepney, python3-secretstorage
 Recommends: sshuttle, libnotify-bin, network-manager-l2tp, network-manager-openvpn
 Section: net
 Priority: optional

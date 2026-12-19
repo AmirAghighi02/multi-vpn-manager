@@ -45,7 +45,7 @@ python3 mvm.py doctor   # troubleshooting; works with no packages installed
 - `iproute2` (`ip`) and `sudo`
 - Optional: `sshuttle` (for SSH tunnels), `journalctl` (for system logs), `systemd --user` (for autostart)
 - The TUI uses the Python packages `textual` and `rich`. `bootstrap` installs them into `./.venv`; the CLI works without them.
-- `export --credentials` / importing such a backup also needs `cryptography`, `jeepney` and `secretstorage`. They go into the same `./.venv`, and are installed automatically the first time you use the option.
+- `export --credentials` / importing such a backup also needs `cryptography`, `jeepney` and `secretstorage`. The .deb depends on the apt packages `python3-cryptography`, `python3-jeepney` and `python3-secretstorage`, so nothing is downloaded at runtime. From a git checkout they are pip-installed into `./.venv` the first time you use the option (or `sudo apt install` those three).
 
 ```bash
 sudo apt install network-manager network-manager-openvpn-gnome network-manager-l2tp-gnome sshuttle python3-venv
