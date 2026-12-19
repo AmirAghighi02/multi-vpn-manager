@@ -4898,13 +4898,69 @@ def make_app():
                     return
                 ta = self.query_one("#routes", TextArea)
                 ta.load_text((ta.text.rstrip() + "\n" if ta.text.strip() else "") + txt)
-            self.app.push_screen(TextPrompt("Import routes", "Path of a text file with one IP/CIDR per line", "~/.vpn-routes.txt"), done)
+            self.app.push_screen(FilePicker("Import routes: pick a text file with one IP/CIDR per line", "~"), done)
 
         @on(Button.Pressed, "#save")
         def _save(self) -> None:
             v = self.value()
             v.pop("_bad", None)
             self.dismiss(v)
+
+        @on(Button.Pressed, "#cancel")
+        def _c(self) -> None:
+            self.dismiss(None)
+
+        def key_escape(self) -> None:
+            self.dismiss(None)
+
+    class FilePicker(ModalScreen[Optional[str]]):
+        """Browse the file system and pick a file (returns its path, or None)."""
+        def __init__(self, title: str = "Choose a file", start: str = "") -> None:
+            super().__init__()
+            self.t = title
+            p = Path(start).expanduser() if start.strip() else Path.home()
+            while not p.is_dir() and p != p.parent:
+                p = p.parent
+            self.start = p if p.is_dir() else Path.home()
+            self.picked: Optional[Path] = None
+
+        def compose(self) -> ComposeResult:
+            from textual.widgets import DirectoryTree
+            with Vertical(classes="modal wide"):
+                yield Static(gradient(self.t, bold=True))
+                yield Label(str(self.start), id="fp-dir")
+                yield DirectoryTree(str(self.start), id="fp-tree")
+                yield Label("", id="fp-sel")
+                with Horizontal(classes="buttons"):
+                    yield Button("Select", variant="success", id="ok", disabled=True)
+                    yield Button("Up", id="up")
+                    yield Button("Home", id="home")
+                    yield Button("Cancel", id="cancel")
+
+        def _go(self, d: Path) -> None:
+            tree = self.query_one("#fp-tree")
+            tree.path = d
+            self.query_one("#fp-dir", Label).update(str(d))
+
+        @on(Button.Pressed, "#up")
+        def _up(self) -> None:
+            self._go(Path(self.query_one("#fp-tree").path).parent)
+
+        @on(Button.Pressed, "#home")
+        def _home(self) -> None:
+            self._go(Path.home())
+
+        def on_directory_tree_file_selected(self, ev) -> None:
+            self.picked = Path(ev.path)
+            self.query_one("#fp-sel", Label).update(str(self.picked))
+            self.query_one("#ok", Button).disabled = False
+
+        def on_directory_tree_directory_selected(self, ev) -> None:
+            self.query_one("#fp-dir", Label).update(str(ev.path))
+
+        @on(Button.Pressed, "#ok")
+        def _ok(self) -> None:
+            self.dismiss(str(self.picked) if self.picked else None)
 
         @on(Button.Pressed, "#cancel")
         def _c(self) -> None:
@@ -5028,7 +5084,9 @@ def make_app():
             with Vertical(classes="modal"):
                 yield Static(gradient("Import VPN configs", bold=True))
                 yield Label("Bundle file (made by Export / `mvm export`)")
-                yield Input(value=str(Path.home() / ("mvm-export-%s.json" % dt.date.today().isoformat())), id="path")
+                with Horizontal(classes="row"):
+                    yield Input(value=str(Path.home() / ("mvm-export-%s.json" % dt.date.today().isoformat())), id="path")
+                    yield Button("Browse…", id="browse")
                 yield Input(placeholder="passphrase (only for an encrypted backup)", password=True, id="pw")
                 with Horizontal(classes="row"):
                     yield Label("overwrite configs / profiles with the same name", classes="inline")
@@ -5040,6 +5098,13 @@ def make_app():
 
         def on_mount(self) -> None:
             self.preview()
+
+        @on(Button.Pressed, "#browse")
+        def _browse(self) -> None:
+            def done(path: Optional[str]) -> None:
+                if path:
+                    self.query_one("#path", Input).value = path
+            self.app.push_screen(FilePicker("Choose the bundle file", self.query_one("#path", Input).value), done)
 
         @on(Input.Changed, "#path")
         @on(Input.Changed, "#pw")
