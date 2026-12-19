@@ -3086,6 +3086,20 @@ def ensure_backup_deps(say: Callable[[str], None] = print, may_exec: bool = True
     return False
 
 
+def install_backup_deps(say: Callable[[str], None] = print) -> Tuple[bool, str]:
+    """install the credentials-backup modules into the private virtualenv WITHOUT restarting (for the running TUI).
+    Works when this process already runs from that venv; otherwise a restart is needed to pick them up."""
+    import importlib
+    if not backup_deps_missing():
+        return True, ""
+    if not bootstrap(say):
+        return False, "could not install %s (needs network access)" % ", ".join(backup_deps_missing())
+    importlib.invalidate_caches()
+    if backup_deps_missing():
+        return False, "installed into %s: restart mvm to use them" % VENV_DIR
+    return True, ""
+
+
 # --- D-Bus value <-> JSON. A typed value is (signature, value); the signature drives the conversion both ways.
 def _sig_end(sig: str, i: int) -> int:
     c = sig[i]
@@ -5011,6 +5025,11 @@ def make_app():
                 pv.update(t)
                 self.query_one("#ok", Button).disabled = False
             except (OSError, ValueError, AttributeError, BackupError) as e:
+                if isinstance(e, BackupError) and "needs the Python modules" in str(e) and not getattr(self, "_installing", False):
+                    self._installing = True      # install once, then preview again
+                    pv.update(Text("installing credentials support (one time, needs network) ...", style=C_YELLOW))
+                    self.app.with_backup_deps(self.preview)
+                    return
                 pv.update(Text(str(e), style=C_RED))
                 self.query_one("#ok", Button).disabled = True
 
@@ -6050,12 +6069,7 @@ def make_app():
                 if not v:
                     return
                 if v["credentials"]:
-                    if backup_deps_missing():
-                        self.notify("credentials need %s: run `mvm export --credentials` once in a terminal to install them"
-                                    % ", ".join(backup_deps_missing()), severity="error", timeout=10)
-                        return
-                    self.notify("reading the profiles and the keyring ...")
-                    self.export_full(v)
+                    self.with_backup_deps(lambda: (self.notify("reading the profiles and the keyring ..."), self.export_full(v)))
                     return
                 data = export_bundle(v["names"], v["strip_routes"], v["strip_hosts"])
                 try:
@@ -6065,6 +6079,23 @@ def make_app():
                 except OSError as e:
                     self.notify("✖ %s" % e, severity="error")
             self.push_screen(ExportForm(names), done)
+
+        def with_backup_deps(self, then: Callable[[], Any]) -> None:
+            """run `then` once cryptography / jeepney / secretstorage are importable, installing them first if needed"""
+            if not backup_deps_missing():
+                then()
+                return
+            self.notify("installing %s into the private virtualenv (one time, needs network) ..." % ", ".join(backup_deps_missing()), timeout=8)
+            self.install_deps(then)
+
+        @work(thread=True, group="backup-deps", exclusive=True)
+        def install_deps(self, then: Callable[[], Any]) -> None:
+            ok, msg = install_backup_deps(lambda m: None)
+            if ok:
+                self.call_from_thread(self.notify, "✔ credentials support installed")
+                self.call_from_thread(then)
+            else:
+                self.call_from_thread(self.notify, "✖ " + msg, severity="error", timeout=12)
 
         @work(thread=True, group="backup")
         def export_full(self, v: Dict[str, Any]) -> None:
@@ -6086,12 +6117,16 @@ def make_app():
             def done(v: Optional[Dict[str, Any]]) -> None:
                 if not v:
                     return
+                try:       # an encrypted / full bundle needs the credentials modules: install them first, then import
+                    peek = json.loads(Path(v["path"]).expanduser().read_text())
+                    if isinstance(peek, dict) and peek.get("format") in (EXPORT_FORMAT_ENC, EXPORT_FORMAT_FULL) and backup_deps_missing():
+                        self.with_backup_deps(lambda: done(v))
+                        return
+                except (OSError, ValueError):
+                    pass
                 try:
                     pw = v["passphrase"]
                     data = read_bundle(Path(v["path"]), (lambda: pw) if pw else None)
-                    if data.get("credentials") and backup_deps_missing():
-                        raise BackupError("credentials need %s: run `mvm import FILE` once in a terminal to install them"
-                                          % ", ".join(backup_deps_missing()))
                     res = import_bundle(data, v["overwrite"], kr=Keyring)
                 except (OSError, ValueError, BackupError) as e:
                     self.notify("✖ %s" % e, severity="error")
