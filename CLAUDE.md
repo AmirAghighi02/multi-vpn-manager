@@ -13,13 +13,27 @@ tunnels) up side by side and applies per-VPN routes and split DNS. `packaging/bu
 - Release = bump `VERSION` in `mvm.py`, commit titled `Bump to X.Y.Z`, annotated tag `vX.Y.Z`.
 - **The .deb is built locally**, not by GitHub: `packaging/build-deb.sh X.Y.Z dist` ->
   `dist/multi-vpn-manager_X.Y.Z_all.deb` (check it with `dpkg-deb -f <deb> Version`).
-- **The user pushes and creates the release manually**, uploading the local .deb, without triggering the
-  GitHub workflow (`.github/workflows/release.yml` fires on any pushed `v*` tag, so it must not run for
-  these releases). Claude may prepare the bump commit, tag and local .deb, but must never push, tag remotely
-  or create the GitHub release. Print the commands for the user instead.
+- **Releases are published manually**, uploading the local .deb, without running the GitHub workflow
+  (`.github/workflows/release.yml` fires on any pushed `v*` tag, and a tag created through the release API
+  can fire it too). By default Claude only prepares the bump commit, tag and local .deb and prints the
+  commands for the user. Claude pushes, tags remotely and creates the release only when the user asks for
+  exactly that in the live session; an earlier approval does not carry over.
+- Steps for a manual release (all from the main checkout, `dist/` stays untracked):
+  1. Feature branch merged into main with `git merge --ff-only`, then `git push origin main`.
+  2. Bump `VERSION` (new feature = minor, fix = patch), `python3 -m py_compile mvm.py`, `bash -n packaging/build-deb.sh`.
+  3. `git commit -am "Bump to X.Y.Z"`, `git tag -a vX.Y.Z -m "..."`, `git push origin main`. The tag is not pushed yet.
+  4. `./packaging/build-deb.sh X.Y.Z dist`, then `dpkg-deb -f dist/multi-vpn-manager_X.Y.Z_all.deb Version`.
+     Do not use a shell glob such as `dist/*X.Y.Z*` in an `&&` chain: zsh aborts the chain when it matches nothing.
+  5. Publish with the workflow switched off, and switch it back on whatever happens:
+     `gh workflow disable release` -> `git push origin vX.Y.Z` ->
+     `gh release create vX.Y.Z dist/multi-vpn-manager_X.Y.Z_all.deb --verify-tag --title "Multi-VPN Manager X.Y.Z" --notes "..."` ->
+     `gh workflow enable release`.
+  6. Check that no run started for the tag (`gh run list --workflow release --limit 3`; the newest run must be an older
+     tag) and that the release has the .deb (`gh release view vX.Y.Z --json assets`).
 - Install locally with `sudo apt install ./dist/multi-vpn-manager_X.Y.Z_all.deb` (the user runs it; sudo asks
   for a password).
-- Never push to main, force-push or merge. Feature work goes on a branch.
+- Never push to main, force-push or merge unless the user asks for it in the live session (a release needs the
+  ff-only merge and the push of main above). Feature work goes on a branch.
 
 ## Commits
 - Imperative subject line that says what changes; a body that explains why.
